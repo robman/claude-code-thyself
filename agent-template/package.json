@@ -1,0 +1,26 @@
+{
+  "name": "claude-code-thyself-agent",
+  "version": "1.0.0",
+  "description": "'Claude, Code Thyself' self-improving agent workspace",
+  "type": "commonjs",
+  "main": "agent-runner.ts",
+  "scripts": {
+    "start": "npx ts-node agent-runner.ts",
+    "typecheck": "npx tsc --noEmit",
+    "lint": "npx eslint . --ext .ts",
+    "sdk:update": "cd sdk && git fetch upstream && git merge upstream/main",
+    "sdk:status": "cd sdk && git status && git log --oneline -5"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "file:./sdk"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.0.0",
+    "ts-node": "^10.9.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "private": true
+}

@@ -1,0 +1,431 @@
+#!/bin/bash
+# git-safe - Git wrapper with guardrails for 'Claude, Code Thyself'
+#
+# Provides safe git operations with naming conventions and protections.
+# Operates on the agent's development repository.
+#
+# Usage: git-safe <command> [args]
+#   status                 - Show working tree status
+#   log [n]                - Show commit log (default: 20)
+#   diff [target]          - Show changes (default: --cached)
+#   branch <subcommand>    - Branch management
+#   add [files]            - Stage files (default: all)
+#   commit <message>       - Commit with message (min 10 chars)
+#   push [branch]          - Push to origin (blocks main)
+#   pull [branch]          - Pull from origin
+#   merge <source> [target]- Merge branches
+#   stash <subcommand>     - Manage stashes
+#   reset <target> [mode]  - Reset to commit
+#   help                   - Show this help message
+
+set -euo pipefail
+
+# Source common functions
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/tool-common.sh"
+
+# Initialize configuration
+load_tool_config
+
+# Agent's development repository
+CLAUDE_CODE_THYSELF_AGENT_HOME="${CLAUDE_CODE_THYSELF_AGENT_HOME:-/home/agent}"
+REPO_DIR="${CLAUDE_CODE_THYSELF_AGENT_HOME}/dev"
+
+# show_help - Display usage information
+show_help() {
+    cat << 'EOF'
+git-safe - Git wrapper with guardrails for 'Claude, Code Thyself'
+
+Usage: git-safe <command> [args]
+
+Commands:
+  status                      Show working tree status (short format)
+  log [n]                     Show commit log (default: 20, oneline format)
+  diff [target]               Show changes (default: --cached for staged)
+  branch list|current|create|switch|delete <name>
+                              Branch management
+                              - create: enforce naming (dev, experiment/, feature/, fix/)
+                              - delete: protect main branch
+  add [files]                 Stage files (default: -A for all)
+  commit <message>            Commit with message (min 10 chars)
+  push [branch]               Push to origin (block direct push to main)
+  pull [branch]               Pull from origin
+  merge <source> [target]     Merge branches (requires clean working dir)
+  stash push|pop|list|show [ref]
+                              Manage stashes
+  reset <target> [mode]       Reset (only allow commit hash, HEAD~n, or origin/*)
+  help                        Show this help message
+
+Environment:
+  CLAUDE_CODE_THYSELF_HOME          Base directory (default: /opt/claude-code-thyself)
+  CLAUDE_CODE_THYSELF_AGENT_HOME    Agent home directory (default: /home/agent)
+
+Examples:
+  git-safe status
+  git-safe branch create feature/add-auth
+  git-safe commit "Add user authentication module"
+  git-safe merge feature/add-auth main
+EOF
+}
+
+# ensure_repo - Verify we're in the agent's repo
+ensure_repo() {
+    if [[ ! -d "$REPO_DIR" ]]; then
+        die "Repository not found: $REPO_DIR"
+    fi
+
+    if [[ ! -d "${REPO_DIR}/.git" ]]; then
+        die "Not a git repository: $REPO_DIR"
+    fi
+}
+
+# cmd_status - Show working tree status
+cmd_status() {
+    ensure_repo
+    git -C "$REPO_DIR" status --short
+    audit "git-safe" "status"
+}
+
+# cmd_log - Show commit log
+# Usage: cmd_log [n]
+cmd_log() {
+    local lines="${1:-20}"
+
+    ensure_repo
+    git -C "$REPO_DIR" log --oneline -n "$lines"
+    audit "git-safe" "log n=$lines"
+}
+
+# cmd_diff - Show changes
+# Usage: cmd_diff [target]
+cmd_diff() {
+    local target="${1:---cached}"
+
+    ensure_repo
+    git -C "$REPO_DIR" diff "$target"
+    audit "git-safe" "diff target=$target"
+}
+
+# cmd_branch - Branch management
+# Usage: cmd_branch <subcommand> [name]
+cmd_branch() {
+    local subcmd="${1:-list}"
+
+    ensure_repo
+
+    case "$subcmd" in
+        list)
+            git -C "$REPO_DIR" branch -a
+            audit "git-safe" "branch list"
+            ;;
+        current)
+            git -C "$REPO_DIR" branch --show-current
+            audit "git-safe" "branch current"
+            ;;
+        create)
+            local branch_name="${2:-}"
+
+            if [[ -z "$branch_name" ]]; then
+                die "Branch name required. Usage: git-safe branch create <name>"
+            fi
+
+            # Enforce naming convention
+            if [[ ! "$branch_name" =~ ^(dev|experiment/|feature/|fix/) ]]; then
+                die "Branch must start with: dev, experiment/, feature/, or fix/"
+            fi
+
+            git -C "$REPO_DIR" checkout -b "$branch_name"
+            echo "Created and switched to branch: $branch_name"
+            audit "git-safe" "branch create name=$branch_name"
+            ;;
+        switch)
+            local branch_name="${2:-}"
+
+            if [[ -z "$branch_name" ]]; then
+                die "Branch name required. Usage: git-safe branch switch <name>"
+            fi
+
+            git -C "$REPO_DIR" checkout "$branch_name"
+            echo "Switched to branch: $branch_name"
+            audit "git-safe" "branch switch name=$branch_name"
+            ;;
+        delete)
+            local branch_name="${2:-}"
+
+            if [[ -z "$branch_name" ]]; then
+                die "Branch name required. Usage: git-safe branch delete <name>"
+            fi
+
+            # Protect main branch
+            if [[ "$branch_name" == "main" || "$branch_name" == "master" ]]; then
+                die "Cannot delete main/master branch"
+            fi
+
+            git -C "$REPO_DIR" branch -d "$branch_name"
+            echo "Deleted branch: $branch_name"
+            audit "git-safe" "branch delete name=$branch_name"
+            ;;
+        *)
+            die "Unknown branch subcommand: $subcmd. Use: list, current, create, switch, delete"
+            ;;
+    esac
+}
+
+# cmd_add - Stage files
+# Usage: cmd_add [files...]
+cmd_add() {
+    ensure_repo
+
+    if [[ $# -eq 0 ]]; then
+        git -C "$REPO_DIR" add -A
+        echo "Staged all changes"
+        audit "git-safe" "add all"
+    else
+        git -C "$REPO_DIR" add "$@"
+        echo "Staged: $*"
+        audit "git-safe" "add files=$*"
+    fi
+}
+
+# cmd_commit - Commit changes
+# Usage: cmd_commit <message>
+cmd_commit() {
+    local message="$*"
+
+    if [[ -z "$message" ]]; then
+        die "Commit message required. Usage: git-safe commit <message>"
+    fi
+
+    # Enforce minimum message length
+    if (( ${#message} < 10 )); then
+        die "Commit message too short (${#message} chars, minimum 10)"
+    fi
+
+    ensure_repo
+
+    # Get list of staged files
+    local staged_files
+    staged_files="$(git -C "$REPO_DIR" diff --cached --name-only)"
+
+    # Check if any staged files are SDK changes
+    if echo "$staged_files" | grep -q '^sdk/'; then
+        echo "SDK changes detected - running SDK tests..."
+        if ! (cd "$REPO_DIR/sdk" && npm test); then
+            echo "Error: SDK tests failed - commit blocked" >&2
+            echo "Fix tests and try again" >&2
+            return 1
+        fi
+        echo "SDK tests passed"
+        audit "git-safe" "sdk-tests passed"
+    fi
+
+    # Check if project has a valid test script
+    if [[ -f "${REPO_DIR}/package.json" ]]; then
+        local test_script
+        test_script="$(grep -o '"test"[[:space:]]*:[[:space:]]*"[^"]*"' "${REPO_DIR}/package.json" 2>/dev/null || true)"
+
+        # Check if test script exists and is not the default placeholder
+        if [[ -n "$test_script" ]] && ! echo "$test_script" | grep -q 'no test specified'; then
+            echo "Running project tests..."
+            if ! (cd "$REPO_DIR" && npm test); then
+                echo "Error: Project tests failed - commit blocked" >&2
+                echo "Fix tests and try again" >&2
+                return 1
+            fi
+            echo "Project tests passed"
+            audit "git-safe" "project-tests passed"
+        fi
+    fi
+
+    git -C "$REPO_DIR" commit -m "$message"
+    local commit_hash
+    commit_hash="$(git -C "$REPO_DIR" rev-parse HEAD)"
+
+    echo "Committed: $commit_hash"
+    audit "git-safe" "commit hash=$commit_hash"
+}
+
+# cmd_push - Push to origin
+# Usage: cmd_push [branch]
+cmd_push() {
+    ensure_repo
+
+    local branch="${1:-$(git -C "$REPO_DIR" branch --show-current)}"
+
+    # Don't allow pushing directly to main
+    if [[ "$branch" == "main" || "$branch" == "master" ]]; then
+        die "Cannot push directly to main/master. Use 'git-safe merge' instead."
+    fi
+
+    git -C "$REPO_DIR" push origin "$branch"
+    echo "Pushed to origin/$branch"
+    audit "git-safe" "push branch=$branch"
+}
+
+# cmd_pull - Pull from origin
+# Usage: cmd_pull [branch]
+cmd_pull() {
+    ensure_repo
+
+    local branch="${1:-$(git -C "$REPO_DIR" branch --show-current)}"
+
+    git -C "$REPO_DIR" pull origin "$branch"
+    echo "Pulled from origin/$branch"
+    audit "git-safe" "pull branch=$branch"
+}
+
+# cmd_merge - Merge branches
+# Usage: cmd_merge <source> [target]
+cmd_merge() {
+    local source_branch="${1:-}"
+    local target_branch="${2:-main}"
+
+    if [[ -z "$source_branch" ]]; then
+        die "Source branch required. Usage: git-safe merge <source> [target]"
+    fi
+
+    ensure_repo
+
+    # Require clean working directory
+    if ! git -C "$REPO_DIR" diff --quiet 2>/dev/null || ! git -C "$REPO_DIR" diff --cached --quiet 2>/dev/null; then
+        die "Working directory not clean. Commit or stash changes first."
+    fi
+
+    git -C "$REPO_DIR" checkout "$target_branch"
+    git -C "$REPO_DIR" merge "$source_branch" --no-ff -m "Merge $source_branch into $target_branch"
+
+    local commit_hash
+    commit_hash="$(git -C "$REPO_DIR" rev-parse HEAD)"
+
+    echo "Merged $source_branch into $target_branch"
+    echo "Commit: $commit_hash"
+    audit "git-safe" "merge source=$source_branch target=$target_branch hash=$commit_hash"
+}
+
+# cmd_stash - Manage stashes
+# Usage: cmd_stash <subcommand> [args]
+cmd_stash() {
+    local subcmd="${1:-push}"
+
+    ensure_repo
+
+    case "$subcmd" in
+        push)
+            shift || true
+            local message="$*"
+
+            if [[ -n "$message" ]]; then
+                git -C "$REPO_DIR" stash push -m "$message"
+            else
+                git -C "$REPO_DIR" stash push
+            fi
+            echo "Changes stashed"
+            audit "git-safe" "stash push"
+            ;;
+        pop)
+            git -C "$REPO_DIR" stash pop
+            echo "Stash applied and removed"
+            audit "git-safe" "stash pop"
+            ;;
+        list)
+            git -C "$REPO_DIR" stash list
+            audit "git-safe" "stash list"
+            ;;
+        show)
+            local ref="${2:-stash@{0}}"
+            git -C "$REPO_DIR" stash show -p "$ref"
+            audit "git-safe" "stash show ref=$ref"
+            ;;
+        *)
+            die "Unknown stash subcommand: $subcmd. Use: push, pop, list, show"
+            ;;
+    esac
+}
+
+# cmd_reset - Reset to commit
+# Usage: cmd_reset <target> [mode]
+cmd_reset() {
+    local target="${1:-}"
+    local mode="${2:---hard}"
+
+    if [[ -z "$target" ]]; then
+        die "Reset target required. Usage: git-safe reset <target> [mode]"
+    fi
+
+    ensure_repo
+
+    # Only allow reset to known safe refs
+    # - Commit hash (7-40 hex chars)
+    # - HEAD reference (HEAD, HEAD~1, HEAD~2, etc.)
+    # - Origin reference (origin/main, origin/feature/foo, etc.)
+    if [[ "$target" =~ ^[0-9a-f]{7,40}$ ]] || \
+       [[ "$target" =~ ^HEAD(~[0-9]+)?$ ]] || \
+       [[ "$target" =~ ^origin/ ]]; then
+        git -C "$REPO_DIR" reset "$mode" "$target"
+        echo "Reset $mode to $target"
+        audit "git-safe" "reset target=$target mode=$mode"
+    else
+        die "Invalid reset target. Use commit hash, HEAD~n, or origin/branch"
+    fi
+}
+
+# Main command dispatcher
+main() {
+    local command="${1:-help}"
+
+    case "$command" in
+        status)
+            cmd_status
+            ;;
+        log)
+            shift || true
+            cmd_log "$@"
+            ;;
+        diff)
+            shift || true
+            cmd_diff "$@"
+            ;;
+        branch)
+            shift || true
+            cmd_branch "$@"
+            ;;
+        add)
+            shift || true
+            cmd_add "$@"
+            ;;
+        commit)
+            shift || true
+            cmd_commit "$@"
+            ;;
+        push)
+            shift || true
+            cmd_push "$@"
+            ;;
+        pull)
+            shift || true
+            cmd_pull "$@"
+            ;;
+        merge)
+            shift || true
+            cmd_merge "$@"
+            ;;
+        stash)
+            shift || true
+            cmd_stash "$@"
+            ;;
+        reset)
+            shift || true
+            cmd_reset "$@"
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            echo "Unknown command: $command" >&2
+            echo "Use 'git-safe help' for usage information." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

@@ -1,0 +1,209 @@
+#!/bin/bash
+# heartbeat - Liveness signal tool for 'Claude, Code Thyself'
+#
+# Manages heartbeat state to indicate agent liveness.
+# Used by cct to detect hung or dead agents.
+#
+# Usage: heartbeat <command> [args]
+#   update [status] [task]  - Update heartbeat (default command)
+#   read                    - Display current heartbeat JSON
+#   age                     - Show seconds since last heartbeat
+#   help                    - Show this help message
+#
+# STATUS-BASED TIMEOUT SYSTEM
+# ---------------------------
+# The status field controls how long the watchdog waits before considering
+# the agent unresponsive. Different operations require different timeout
+# windows:
+#
+#   Status        Timeout   Use Case
+#   ------------  --------  ----------------------------------------
+#   ok            10 min    Normal operation, routine tasks
+#   working       30 min    Deep analysis, complex multi-step tasks
+#   waiting        5 min    Waiting for external input (short timeout)
+#
+# The agent should update its heartbeat with the appropriate status
+# before beginning operations that may take longer than normal. The
+# watchdog (monitor.sh) checks the status field to determine which
+# timeout threshold to apply.
+#
+# Example: Before starting a complex refactoring task:
+#   heartbeat update working "Refactoring authentication module"
+
+set -euo pipefail
+
+# Source common functions
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/tool-common.sh"
+
+# Initialize configuration
+load_tool_config
+
+# Heartbeat file location
+HEARTBEAT_FILE="${CLAUDE_CODE_THYSELF_STATE_DIR}/heartbeat.json"
+
+# show_help - Display usage information
+show_help() {
+    cat << 'EOF'
+heartbeat - Liveness signal tool for 'Claude, Code Thyself'
+
+Usage: heartbeat <command> [args]
+
+Commands:
+  update [status] [task]  Update heartbeat file with timestamp
+                          status: Agent status (default: "ok")
+                          task: Current task description (default: "unknown")
+  read                    Display current heartbeat JSON
+  age                     Show seconds since last heartbeat
+  help                    Show this help message
+
+Status Modes:
+  The status parameter controls cct timeout behavior. Choose the
+  appropriate status based on what the agent is doing:
+
+  Status        Timeout   When to Use
+  ------------  --------  ------------------------------------------------
+  ok            10 min    Normal operation, routine tasks, quick responses
+  working       30 min    Deep analysis, complex refactoring, multi-step tasks
+  waiting        5 min    Waiting for external input or resources
+
+  The cct monitors the heartbeat age and compares it against the
+  timeout for the current status. If the heartbeat is older than the
+  timeout, the cct considers the agent unresponsive.
+
+  Important: Always update to "working" BEFORE starting long-running
+  operations to prevent the cct from interrupting complex tasks.
+
+Environment:
+  CLAUDE_CODE_THYSELF_HOME      Base directory (default: /opt/claude-code-thyself)
+  AGENT_SESSION_ID              Current session ID (default: "unknown")
+
+Examples:
+  # Normal operation
+  heartbeat update ok "Processing user request"
+
+  # Before starting a complex task (extends timeout to 30 min)
+  heartbeat update working "Refactoring authentication module"
+
+  # Waiting for external API response
+  heartbeat update waiting "Awaiting API callback"
+
+  # Check current heartbeat
+  heartbeat read
+
+  # Check how long since last update
+  heartbeat age
+EOF
+}
+
+# cmd_update - Update heartbeat file
+# Usage: cmd_update [status] [task]
+cmd_update() {
+    local status="${1:-ok}"
+    local task="${2:-unknown}"
+    local session_id="${AGENT_SESSION_ID:-unknown}"
+    local timestamp
+    local datetime
+
+    timestamp="$(date +%s)"
+    datetime="$(date -Iseconds)"
+
+    # Ensure state directory exists
+    require_file "$HEARTBEAT_FILE"
+
+    # Use jq for proper JSON encoding
+    if command -v jq &>/dev/null; then
+        jq -n \
+            --argjson timestamp "$timestamp" \
+            --arg datetime "$datetime" \
+            --arg status "$status" \
+            --arg task "$task" \
+            --arg session "$session_id" \
+            '{
+                timestamp: $timestamp,
+                datetime: $datetime,
+                status: $status,
+                task: $task,
+                session: $session
+            }' > "$HEARTBEAT_FILE"
+    else
+        # Fallback without jq (basic escaping)
+        cat > "$HEARTBEAT_FILE" << EOF
+{
+    "timestamp": ${timestamp},
+    "datetime": "${datetime}",
+    "status": "${status//\"/\\\"}",
+    "task": "${task//\"/\\\"}",
+    "session": "${session_id//\"/\\\"}"
+}
+EOF
+    fi
+
+    audit "heartbeat" "update status=$status task=$task"
+    echo "Heartbeat updated"
+}
+
+# cmd_read - Display current heartbeat
+cmd_read() {
+    if [[ -f "$HEARTBEAT_FILE" ]]; then
+        cat "$HEARTBEAT_FILE"
+        audit "heartbeat" "read"
+    else
+        echo '{"error": "no heartbeat file"}'
+    fi
+}
+
+# cmd_age - Show seconds since last heartbeat
+cmd_age() {
+    if [[ -f "$HEARTBEAT_FILE" ]]; then
+        local last now
+
+        if command -v jq &>/dev/null; then
+            last="$(jq -r '.timestamp' "$HEARTBEAT_FILE")"
+        else
+            # Fallback: extract timestamp with grep/sed
+            last="$(grep -o '"timestamp":[[:space:]]*[0-9]*' "$HEARTBEAT_FILE" | grep -o '[0-9]*')"
+        fi
+
+        # Validate timestamp
+        if [[ -z "$last" || ! "$last" =~ ^[0-9]+$ ]]; then
+            echo "999999"
+            return
+        fi
+
+        now="$(date +%s)"
+        echo $((now - last))
+        audit "heartbeat" "age"
+    else
+        # Return large value if no heartbeat file
+        echo "999999"
+    fi
+}
+
+# Main command dispatcher
+main() {
+    local command="${1:-update}"
+
+    case "$command" in
+        update)
+            shift || true
+            cmd_update "$@"
+            ;;
+        read)
+            cmd_read
+            ;;
+        age)
+            cmd_age
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            echo "Unknown command: $command" >&2
+            echo "Use 'heartbeat help' for usage information." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

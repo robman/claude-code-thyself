@@ -1,0 +1,247 @@
+#!/bin/bash
+# memory - Memory management tool for 'Claude, Code Thyself'
+#
+# Interfaces with the claude-mem worker service for persistent memory retrieval.
+# claude-mem automatically captures observations through Claude Code hooks.
+# This tool provides search and retrieval operations.
+#
+# Usage: memory <command> [args]
+#   search <query>       - Search observations by text
+#   list [limit]         - List recent observations (default: 20)
+#   status               - Check claude-mem worker status
+#   help                 - Show this help message
+#
+# Note: claude-mem automatically captures observations via Claude Code hooks.
+# Manual storage is not supported - the agent's tool outputs are captured automatically.
+
+set -euo pipefail
+
+# Source common functions
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/tool-common.sh"
+
+# Initialize configuration
+load_tool_config
+
+# Memory layer configuration
+# claude-mem stores its database in the agent's home directory
+CLAUDE_MEM_URL="${CLAUDE_MEM_URL:-http://localhost:37777}"
+CLAUDE_MEM_DATA_DIR="${CLAUDE_MEM_DATA_DIR:-/home/agent/.claude-mem}"
+MEMORY_DB="${MEMORY_DB:-${CLAUDE_MEM_DATA_DIR}/claude-mem.db}"
+BACKUP_DIR="${BACKUP_DIR:-/opt/claude-code-thyself/memory-layer/data/backups}"
+
+# show_help - Display usage information
+show_help() {
+    cat << 'EOF'
+memory - Memory management tool for 'Claude, Code Thyself'
+
+Usage: memory <command> [args]
+
+Commands:
+  search <query>        Search observations by text query
+  list [limit]          List recent observations (default: 20)
+  status                Check claude-mem worker status and database info
+  help                  Show this help message
+
+How claude-mem Works:
+  claude-mem automatically captures observations from Claude Code tool outputs
+  via lifecycle hooks (PostToolUse, SessionEnd, etc.). The agent doesn't need
+  to manually store memories - they're captured automatically during normal
+  operation.
+
+  Use 'search' to find relevant past observations and 'list' to see recent ones.
+
+Environment:
+  CLAUDE_MEM_URL       claude-mem API URL (default: http://localhost:37777)
+  CLAUDE_MEM_DATA_DIR  claude-mem data directory (default: /home/agent/.claude-mem)
+  MEMORY_DB            Path to SQLite database (default: /home/agent/.claude-mem/claude-mem.db)
+
+Examples:
+  # Search for observations about API patterns
+  memory search "API pattern"
+
+  # List recent observations
+  memory list
+  memory list 50
+
+  # Check status
+  memory status
+EOF
+}
+
+# url_encode - URL encode a string
+# Usage: url_encode "string to encode"
+url_encode() {
+    local string="$1"
+    # Use Python for reliable URL encoding
+    if command -v python3 &>/dev/null; then
+        python3 -c "import urllib.parse; print(urllib.parse.quote('''$string''', safe=''))"
+    else
+        # Fallback: basic encoding using printf
+        printf '%s' "$string" | sed 's/ /%20/g; s/"/%22/g; s/#/%23/g; s/&/%26/g; s/+/%2B/g'
+    fi
+}
+
+# check_api_available - Check if claude-mem API is responding
+# Returns 0 if available, 1 if not
+check_api_available() {
+    curl -sf --connect-timeout 2 --max-time 5 "${CLAUDE_MEM_URL}/health" >/dev/null 2>&1 || \
+    curl -sf --connect-timeout 2 --max-time 5 "${CLAUDE_MEM_URL}/" >/dev/null 2>&1
+}
+
+# cmd_search - Search observations by query
+# Usage: cmd_search <query>
+cmd_search() {
+    local query="${*:-}"
+
+    if [[ -z "$query" ]]; then
+        die "Query required. Usage: memory search <query>"
+    fi
+
+    # URL encode the query
+    local encoded_query
+    encoded_query="$(url_encode "$query")"
+
+    # Attempt to search via API
+    local result
+    result=$(curl -sf --connect-timeout 5 --max-time 10 \
+        "${CLAUDE_MEM_URL}/api/search?query=${encoded_query}" 2>/dev/null) || {
+        echo "WARNING: claude-mem API not responding at ${CLAUDE_MEM_URL}"
+        echo "Cannot search observations. Ensure claude-mem worker is running."
+        audit "memory" "search FAILED query='$query' (API unavailable)"
+        return 1
+    }
+
+    # Output result
+    if command -v jq &>/dev/null; then
+        echo "$result" | jq '.' 2>/dev/null || echo "$result"
+    else
+        echo "$result"
+    fi
+
+    audit "memory" "search query='$query'"
+}
+
+# cmd_list - List recent observations
+# Usage: cmd_list [limit]
+cmd_list() {
+    local limit="${1:-20}"
+
+    # Validate limit is a number
+    if ! [[ "$limit" =~ ^[0-9]+$ ]]; then
+        die "Limit must be a number. Usage: memory list [limit]"
+    fi
+
+    # Attempt to list via API
+    local result
+    result=$(curl -sf --connect-timeout 5 --max-time 10 \
+        "${CLAUDE_MEM_URL}/api/observations?limit=${limit}" 2>/dev/null) || {
+        echo "WARNING: claude-mem API not responding at ${CLAUDE_MEM_URL}"
+        echo "Cannot list observations. Ensure claude-mem worker is running."
+        audit "memory" "list FAILED limit=$limit (API unavailable)"
+        return 1
+    }
+
+    # Output result
+    if command -v jq &>/dev/null; then
+        echo "$result" | jq '.' 2>/dev/null || echo "$result"
+    else
+        echo "$result"
+    fi
+
+    audit "memory" "list limit=$limit"
+}
+
+# cmd_status - Check claude-mem status and database info
+cmd_status() {
+    echo "Memory System Status"
+    echo "===================="
+    echo ""
+
+    # Check if claude-mem worker is running
+    echo "Worker Status:"
+    if check_api_available; then
+        echo "  claude-mem: RUNNING (${CLAUDE_MEM_URL})"
+
+        # Try to get additional info from health endpoint
+        local health_info
+        health_info=$(curl -sf --connect-timeout 2 --max-time 5 "${CLAUDE_MEM_URL}/health" 2>/dev/null || echo "")
+        if [[ -n "$health_info" ]]; then
+            echo "  Health: $health_info"
+        fi
+    else
+        echo "  claude-mem: NOT RESPONDING (${CLAUDE_MEM_URL})"
+    fi
+    echo ""
+
+    # Check database file
+    echo "Database:"
+    if [[ -f "$MEMORY_DB" ]]; then
+        local db_size
+        db_size=$(du -h "$MEMORY_DB" 2>/dev/null | cut -f1)
+        echo "  Path: $MEMORY_DB"
+        echo "  Size: $db_size"
+
+        # Try to get record count if sqlite3 is available
+        if command -v sqlite3 &>/dev/null; then
+            local count
+            count=$(sqlite3 "$MEMORY_DB" "SELECT COUNT(*) FROM observations" 2>/dev/null || echo "unknown")
+            echo "  Observations: $count"
+        fi
+    else
+        echo "  Path: $MEMORY_DB"
+        echo "  Status: NOT FOUND"
+    fi
+    echo ""
+
+    # Check backups
+    echo "Backups:"
+    echo "  Path: $BACKUP_DIR"
+    if [[ -d "$BACKUP_DIR" ]]; then
+        local backup_count
+        backup_count=$(find "$BACKUP_DIR" -name "*.sql" -type f 2>/dev/null | wc -l)
+        echo "  Count: $backup_count"
+
+        # Show latest backup if any exist
+        if (( backup_count > 0 )); then
+            local latest
+            latest=$(ls -t "$BACKUP_DIR"/*.sql 2>/dev/null | head -1)
+            if [[ -n "$latest" ]]; then
+                echo "  Latest: $(basename "$latest")"
+            fi
+        fi
+    else
+        echo "  Status: Directory not found"
+    fi
+
+    audit "memory" "status"
+}
+
+# Main command dispatcher
+main() {
+    local command="${1:-help}"
+
+    case "$command" in
+        search)
+            shift || true
+            cmd_search "$@"
+            ;;
+        list)
+            shift || true
+            cmd_list "$@"
+            ;;
+        status)
+            cmd_status
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            echo "Unknown command: $command" >&2
+            echo "Use 'memory help' for usage information." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

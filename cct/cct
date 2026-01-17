@@ -1,0 +1,746 @@
+#!/bin/bash
+# cct - Main CLI for 'Claude, Code Thyself'
+#
+# Usage: cct <command> [options]
+#
+# When run with 'cct start', enters interactive mode with commands:
+#   status (s)      Show agent and system status
+#   agent-start     Start the agent (detached)
+#   pause (p)       Pause agent (suspend heartbeat checks)
+#   resume (r)      Resume agent (if running and paused)
+#   agent-stop      Stop the agent
+#   stop (q)        Exit CCT (prompts about agent)
+#   help (h, ?)     Show available commands
+#   <message>       Send message to agent
+#
+# Other CLI Commands:
+#   status          Show agent and system status
+#   logs [-f]       Show cct logs (use -f to follow)
+#   help            Show this help message
+#
+# The cct CLI provides a unified interface for managing the
+# 'Claude, Code Thyself' agent and monitoring infrastructure.
+#
+# This script always runs as the 'cct' user for security.
+
+set -euo pipefail
+
+# Always run as cct user
+CCT_USER="${CLAUDE_CODE_THYSELF_CCT_USER:-cct}"
+if [[ "$(whoami)" != "$CCT_USER" ]]; then
+    exec sudo -u "$CCT_USER" "$0" "$@"
+fi
+
+# Resolve symlinks to get the real script directory
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [[ -L "$SCRIPT_PATH" ]]; do
+    SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+    SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+    [[ "$SCRIPT_PATH" != /* ]] && SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_PATH"
+done
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+
+# Load configuration for paths
+if [[ -f "/etc/claude-code-thyself.conf" ]]; then
+    source "/etc/claude-code-thyself.conf"
+fi
+
+CLAUDE_CODE_THYSELF_HOME="${CLAUDE_CODE_THYSELF_HOME:-/opt/claude-code-thyself}"
+LOG_DIR="${CLAUDE_CODE_THYSELF_LOG_DIR:-/var/log/claude-code-thyself}"
+STATE_DIR="${CLAUDE_CODE_THYSELF_HOME}/state"
+MONITOR_PID_FILE="${STATE_DIR}/monitor.pid"
+AGENT_PID_FILE="${STATE_DIR}/agent.pid"
+AGENT_USER="${CLAUDE_CODE_THYSELF_AGENT_USER:-agent}"
+
+# Track if we started the monitor (for cleanup on exit)
+MONITOR_STARTED_BY_US=false
+
+show_help() {
+    cat <<EOF
+cct - 'Claude, Code Thyself' CLI
+
+Usage: cct <command> [options]
+
+Commands:
+    start               Enter interactive mode (auto-starts monitor)
+    stop                Stop the cct monitor
+    status              Show agent, heartbeat, and session status
+    say <message>       Send a message to the running agent
+    logs [-f]           Show cct logs (-f to follow/tail)
+    help                Show this help message
+
+Agent Commands (also available in interactive mode):
+    agent-start         Start the agent as detached background process
+    agent-stop          Stop the agent
+    agent-restart       Restart the agent
+    agent-pause         Pause the agent (suspends heartbeat checks)
+    agent-resume        Resume the agent from pause
+
+Examples:
+    cct start              # Enter interactive mode
+    cct stop               # Stop monitor (prompts if agent running)
+    cct status             # Check current status
+    cct logs -f            # Follow log output
+
+Interactive Mode Commands:
+    status (s)          Show agent/heartbeat/session status
+    agent-start         Start the agent (detached background process)
+    pause (p)           Pause agent (suspend heartbeat checks)
+    resume (r)          Resume agent (if running and paused)
+    agent-stop          Stop the agent
+    stop (q, quit)      Exit CCT (prompts about agent)
+    help (h, ?)         Show available commands
+    <anything else>     Send as message to agent
+
+EOF
+}
+
+# Check if agent is running via PID file
+is_agent_running() {
+    if [[ ! -f "$AGENT_PID_FILE" ]]; then
+        # Fallback: check for agent process via pgrep
+        if pgrep -u "$AGENT_USER" -f "agent-runner" >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
+    fi
+
+    local pid
+    pid="$(cat "$AGENT_PID_FILE" 2>/dev/null)" || return 1
+
+    # Verify PID is a number
+    if ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+        rm -f "$AGENT_PID_FILE" 2>/dev/null || true
+        return 1
+    fi
+
+    # Check if process is still running
+    if kill -0 "$pid" 2>/dev/null; then
+        return 0
+    else
+        # Stale PID file - process is gone
+        rm -f "$AGENT_PID_FILE" 2>/dev/null || true
+        return 1
+    fi
+}
+
+# Get agent PID from file
+get_agent_pid() {
+    if [[ -f "$AGENT_PID_FILE" ]]; then
+        cat "$AGENT_PID_FILE" 2>/dev/null || echo ""
+    else
+        echo ""
+    fi
+}
+
+# Check if monitor is running using PID file
+is_monitor_running() {
+    if [[ ! -f "$MONITOR_PID_FILE" ]]; then
+        return 1
+    fi
+
+    local pid
+    pid="$(cat "$MONITOR_PID_FILE" 2>/dev/null)" || return 1
+
+    # Verify PID is a number
+    if ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+        rm -f "$MONITOR_PID_FILE" 2>/dev/null || true
+        return 1
+    fi
+
+    # Check if process is still running
+    if kill -0 "$pid" 2>/dev/null; then
+        return 0
+    else
+        # Stale PID file - process is gone
+        rm -f "$MONITOR_PID_FILE" 2>/dev/null || true
+        return 1
+    fi
+}
+
+# Prompt for confirmation
+confirm() {
+    local message="$1"
+    local response
+    read -r -p "$message [y/N] " response
+    case "$response" in
+        [yY][eE][sS]|[yY])
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# ============================================================================
+# Interactive Mode Functions
+# ============================================================================
+
+# Show help for interactive mode commands
+show_interactive_help() {
+    cat <<EOF
+Interactive Commands:
+    status, s       Show agent/heartbeat/session status
+    agent-start     Start the agent (detached)
+    pause, p        Pause agent (suspend heartbeat checks)
+    resume, r       Resume agent (if running and paused)
+    agent-stop      Stop the agent
+    stop, quit, q   Exit CCT (prompts about agent)
+    help, h, ?      Show this help
+
+Anything else you type will be sent as a message to the agent.
+EOF
+}
+
+# Start monitor in background if not already running
+ensure_monitor_running() {
+    if is_monitor_running; then
+        echo "Monitor already running."
+        return 0
+    fi
+
+    # Clear stale spawn_enabled file - user must explicitly 'agent-start'
+    # This prevents auto-spawn from a previous session
+    rm -f "${STATE_DIR}/spawn_enabled" 2>/dev/null || true
+
+    echo "Starting monitor in background..."
+    CCT_DAEMON=1 nohup "$SCRIPT_DIR/monitor.sh" >> "${LOG_DIR}/cct.log" 2>&1 &
+    local monitor_pid=$!
+    echo "$monitor_pid" > "$MONITOR_PID_FILE"
+    MONITOR_STARTED_BY_US=true
+    echo "Monitor started (PID: $monitor_pid)"
+}
+
+# Stop monitor if we started it
+stop_monitor_if_ours() {
+    if [[ "$MONITOR_STARTED_BY_US" == "true" ]]; then
+        if is_monitor_running; then
+            echo "Stopping monitor..."
+            local pid
+            pid="$(cat "$MONITOR_PID_FILE" 2>/dev/null)" || true
+            if [[ -n "$pid" ]] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+                kill "$pid" 2>/dev/null || true
+                sleep 1
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+            rm -f "$MONITOR_PID_FILE" 2>/dev/null || true
+            echo "Monitor stopped."
+        fi
+    fi
+}
+
+# Handle crash/interrupt - set agent-paused and exit
+crash_handler() {
+    echo ""
+    echo "Interrupted - pausing agent heartbeat checks..."
+    local pause_file="${STATE_DIR}/agent-paused"
+    date -Iseconds > "$pause_file" 2>/dev/null || true
+    chmod 644 "$pause_file" 2>/dev/null || true
+    echo "Agent paused. Use 'cct start' and 'resume' to continue."
+    exit 130
+}
+
+# Dispatch user input in interactive mode
+# Single word/char matching keyword -> execute command
+# Everything else -> send as message to agent
+dispatch_input() {
+    local input="$1"
+
+    # Trim leading and trailing whitespace only (preserve everything else verbatim)
+    # Don't use xargs - it mangles quotes, dashes, and whitespace
+    input="${input#"${input%%[![:space:]]*}"}"  # trim leading
+    input="${input%"${input##*[![:space:]]}"}"  # trim trailing
+
+    # Empty input - just show prompt again
+    if [[ -z "$input" ]]; then
+        return 0
+    fi
+
+    # Dispatch based on input
+    case "$input" in
+        # Status command and alias
+        status|s)
+            cmd_status
+            ;;
+
+        # Agent start (no alias - intentional)
+        agent-start)
+            cmd_agent_start
+            ;;
+
+        # Pause command and alias
+        pause|p)
+            cmd_agent_pause
+            ;;
+
+        # Resume command and alias
+        resume|r)
+            # Check if agent is running
+            if ! is_agent_running; then
+                echo "Agent is not running. Use 'agent-start' to start it."
+                return 0
+            fi
+            # Check if agent is paused
+            local pause_file="${STATE_DIR}/agent-paused"
+            if [[ ! -f "$pause_file" ]]; then
+                echo "Agent is already running and not paused."
+                return 0
+            fi
+            # Running and paused - resume
+            rm -f "$pause_file"
+            echo "Agent resumed."
+            ;;
+
+        # Agent stop (no alias - intentional)
+        agent-stop)
+            cmd_agent_stop
+            ;;
+
+        # Exit commands and aliases
+        stop|quit|q)
+            # Return special code to signal exit
+            return 99
+            ;;
+
+        # Help commands and aliases
+        help|h|\?)
+            show_interactive_help
+            ;;
+
+        # Everything else is a message to the agent
+        *)
+            cmd_say "$input"
+            ;;
+    esac
+
+    return 0
+}
+
+# Main interactive loop
+cmd_start_interactive() {
+    echo "Claude, Code Thyself - Interactive Mode"
+    echo "========================================"
+    echo ""
+
+    # Auto-start monitor if not running
+    ensure_monitor_running
+    echo ""
+
+    # Set up crash handler for SIGINT, SIGTERM
+    trap crash_handler SIGINT SIGTERM
+
+    # Show initial status
+    echo "Current status:"
+    cmd_status 2>/dev/null || true
+    echo ""
+
+    show_interactive_help
+    echo ""
+
+    # Main read loop
+    while true; do
+        local input
+        # Use -e for readline support only if stdin is a terminal
+        # (sudo may not preserve full TTY capabilities)
+        if [[ -t 0 ]]; then
+            if ! read -r -e -p "cct> " input; then
+                # EOF (Ctrl+D) - treat like quit
+                echo ""
+                break
+            fi
+        else
+            # Fallback without readline
+            echo -n "cct> "
+            if ! read -r input; then
+                echo ""
+                break
+            fi
+        fi
+
+        # Dispatch the input
+        local result=0
+        dispatch_input "$input" || result=$?
+
+        # Check for exit signal (return code 99)
+        if [[ $result -eq 99 ]]; then
+            break
+        fi
+
+        echo ""
+    done
+
+    # Clean exit handling (same as cmd_stop)
+    echo ""
+
+    # Stop monitor if we started it
+    stop_monitor_if_ours
+
+    # Check if agent is still running and prompt
+    if is_agent_running; then
+        echo ""
+        echo "Note: Agent is still running as background process."
+        if confirm "Do you also want to stop the agent?"; then
+            cmd_agent_stop
+        else
+            echo "Agent left running. Use 'cct start' to reconnect."
+        fi
+    fi
+
+    echo "Goodbye."
+}
+
+cmd_start() {
+    # No arguments accepted anymore (removed --daemon)
+    if [[ $# -gt 0 ]]; then
+        echo "Unknown option: $1" >&2
+        echo "Note: --daemon option has been removed. 'cct start' now enters interactive mode." >&2
+        return 1
+    fi
+
+    # Enter interactive mode
+    cmd_start_interactive
+}
+
+cmd_stop() {
+    if ! is_monitor_running; then
+        echo "CCT monitor is not running."
+    else
+        echo "Stopping cct monitor..."
+        local pid
+        pid="$(cat "$MONITOR_PID_FILE" 2>/dev/null)" || true
+        if [[ -n "$pid" ]] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+            kill "$pid" 2>/dev/null || true
+            # Wait briefly for process to terminate
+            sleep 1
+            # Force kill if still running
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "$MONITOR_PID_FILE" 2>/dev/null || true
+        echo "CCT monitor stopped."
+    fi
+
+    # Check if agent is still running and prompt
+    if is_agent_running; then
+        echo ""
+        echo "Note: Agent is still running."
+        if confirm "Do you also want to stop the agent?"; then
+            cmd_agent_stop
+        else
+            echo "Agent left running. Use 'cct agent-stop' to stop it later."
+        fi
+    fi
+}
+
+cmd_status() {
+    "$SCRIPT_DIR/monitor.sh" --status
+}
+
+cmd_logs() {
+    local follow=false
+    local log_file="${LOG_DIR}/cct.log"
+
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -f|--follow)
+                follow=true
+                shift
+                ;;
+            *)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    if [[ ! -f "$log_file" ]]; then
+        echo "Log file not found: $log_file"
+        return 1
+    fi
+
+    if [[ "$follow" == "true" ]]; then
+        exec tail -f "$log_file"
+    else
+        tail -100 "$log_file"
+    fi
+}
+
+cmd_agent_start() {
+    local mode="normal"
+
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --mode|-m)
+                mode="$2"
+                shift 2
+                ;;
+            *)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    if is_agent_running; then
+        local pid
+        pid="$(get_agent_pid)"
+        echo "Agent is already running (PID: ${pid:-unknown})."
+        echo "Use 'cct agent-restart' to restart."
+        return 0
+    fi
+
+    echo "Starting agent (mode: $mode)..."
+    "$SCRIPT_DIR/spawn-agent.sh" --mode "$mode"
+    echo "Agent started as background process."
+    echo "Use 'cct logs -f' to monitor, or 'tail -f ${LOG_DIR}/agent-stdout.log' for agent output."
+}
+
+# Check if agent has uncommitted changes
+has_uncommitted_changes() {
+    local agent_dev_dir="/home/${AGENT_USER}/dev"
+    local status_output
+    status_output=$(sudo -u "$AGENT_USER" git -C "$agent_dev_dir" status --porcelain 2>/dev/null || echo "")
+    [[ -n "$status_output" ]]
+}
+
+cmd_agent_graceful_stop() {
+    local shutdown_file="${STATE_DIR}/shutdown-requested"
+    local timeout=60
+    local interval=5
+
+    # Create shutdown-requested file with timestamp
+    date -Iseconds > "$shutdown_file"
+    chmod 644 "$shutdown_file" 2>/dev/null || true
+
+    echo "Graceful shutdown requested. Agent will commit and exit."
+
+    # Wait for agent to stop
+    local elapsed=0
+    while is_agent_running && [[ $elapsed -lt $timeout ]]; do
+        sleep "$interval"
+        elapsed=$((elapsed + interval))
+        echo "Waiting for agent to stop... (${elapsed}s/${timeout}s)"
+    done
+
+    # Check if agent stopped
+    if ! is_agent_running; then
+        echo "Agent stopped gracefully."
+        rm -f "$shutdown_file" 2>/dev/null || true
+        rm -f "${STATE_DIR}/spawn_enabled" 2>/dev/null || true
+        return 0
+    fi
+
+    # Timeout reached - ask user
+    echo ""
+    echo "Agent didn't stop within ${timeout} seconds."
+    if confirm "Force stop now?"; then
+        # Clean up and force stop
+        rm -f "$shutdown_file" 2>/dev/null || true
+        force_agent_stop
+    else
+        echo "Graceful shutdown still pending. Agent will stop when ready."
+        echo "Use 'cct agent-stop' again to force stop."
+    fi
+}
+
+force_agent_stop() {
+    echo "Force stopping agent..."
+
+    local pid
+    pid="$(get_agent_pid)"
+
+    if [[ -n "$pid" ]] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+        # Try graceful termination first (need sudo to kill agent user's processes)
+        sudo kill "$pid" 2>/dev/null || true
+        sleep 2
+        # Force kill if still running
+        sudo kill -9 "$pid" 2>/dev/null || true
+    fi
+
+    # Kill any remaining agent processes (fallback)
+    sudo pkill -u "$AGENT_USER" -f "agent-runner" 2>/dev/null || true
+    sudo pkill -u "$AGENT_USER" -f "ts-node" 2>/dev/null || true
+
+    # Clean up PID file
+    rm -f "$AGENT_PID_FILE" 2>/dev/null || true
+
+    # Remove spawn_enabled to prevent monitor from auto-restarting
+    rm -f "${STATE_DIR}/spawn_enabled" 2>/dev/null || true
+
+    echo "Agent stopped."
+    echo "Monitor will NOT auto-restart. Use 'cct agent-start' to restart."
+}
+
+cmd_agent_stop() {
+    if ! is_agent_running; then
+        echo "Agent is not running."
+        # Still remove spawn_enabled to prevent auto-restart
+        rm -f "${STATE_DIR}/spawn_enabled" 2>/dev/null || true
+        return 0
+    fi
+
+    # Check for uncommitted changes
+    if has_uncommitted_changes; then
+        echo "Agent has uncommitted changes in /home/${AGENT_USER}/dev"
+        echo ""
+        echo "Options:"
+        echo "  1) Let agent finish and commit (graceful shutdown)"
+        echo "  2) Pause instead (suspend agent, keep changes)"
+        echo "  3) Force stop (discard in-progress work)"
+        echo ""
+        local choice
+        read -r -p "Choose [1/2/3]: " choice
+        case "$choice" in
+            1)
+                cmd_agent_graceful_stop
+                return $?
+                ;;
+            2)
+                cmd_agent_pause
+                return $?
+                ;;
+            3)
+                force_agent_stop
+                return 0
+                ;;
+            *)
+                echo "Invalid choice. Aborting."
+                return 1
+                ;;
+        esac
+    fi
+
+    # No uncommitted changes - proceed with normal stop
+    force_agent_stop
+}
+
+cmd_say() {
+    local message="$*"
+    local msg_file="${STATE_DIR}/user-message.txt"
+
+    if [[ -z "$message" ]]; then
+        echo "Usage: cct say <message>"
+        echo "Sends a message to the running agent"
+        return 1
+    fi
+
+    echo "$message" >> "$msg_file"
+    chmod 664 "$msg_file" 2>/dev/null || true
+    chown cct:agent "$msg_file" 2>/dev/null || true
+    echo "Message queued for agent: $message"
+}
+
+cmd_agent_restart() {
+    local mode="normal"
+
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --mode|-m)
+                mode="$2"
+                shift 2
+                ;;
+            *)
+                echo "Unknown option: $1" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    echo "Restarting agent (mode: $mode)..."
+    exec "$SCRIPT_DIR/spawn-agent.sh" --restart --mode "$mode"
+}
+
+cmd_agent_pause() {
+    local pause_file="${STATE_DIR}/agent-paused"
+
+    if [[ -f "$pause_file" ]]; then
+        echo "Agent is already paused."
+        echo "Paused at: $(cat "$pause_file")"
+        return 0
+    fi
+
+    # Create pause file with timestamp
+    date -Iseconds > "$pause_file"
+    chmod 644 "$pause_file" 2>/dev/null || true
+
+    echo "Agent paused."
+    echo "Heartbeat timeout checks are suspended."
+    echo "Use 'cct agent-resume' to resume."
+}
+
+cmd_agent_resume() {
+    local pause_file="${STATE_DIR}/agent-paused"
+
+    if [[ ! -f "$pause_file" ]]; then
+        echo "Agent is not paused."
+        return 0
+    fi
+
+    local paused_at
+    paused_at="$(cat "$pause_file" 2>/dev/null || echo "unknown")"
+
+    # Remove pause file
+    rm -f "$pause_file"
+
+    echo "Agent resumed."
+    echo "Was paused since: $paused_at"
+    echo "Heartbeat timeout checks are now active."
+}
+
+# Main command dispatcher
+main() {
+    local command="${1:-help}"
+
+    case "$command" in
+        start)
+            shift || true
+            cmd_start "$@"
+            ;;
+        stop)
+            cmd_stop
+            ;;
+        status)
+            cmd_status
+            ;;
+        logs)
+            shift || true
+            cmd_logs "$@"
+            ;;
+        agent-start)
+            shift || true
+            cmd_agent_start "$@"
+            ;;
+        agent-stop)
+            cmd_agent_stop
+            ;;
+        agent-restart)
+            shift || true
+            cmd_agent_restart "$@"
+            ;;
+        agent-pause)
+            cmd_agent_pause
+            ;;
+        agent-resume)
+            cmd_agent_resume
+            ;;
+        # Keep 'restart' as alias for agent-restart for backwards compatibility
+        restart)
+            shift || true
+            cmd_agent_restart "$@"
+            ;;
+        say)
+            shift || true
+            cmd_say "$@"
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            echo "Unknown command: $command" >&2
+            echo "Use 'cct help' for usage information." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

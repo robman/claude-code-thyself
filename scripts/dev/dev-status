@@ -1,0 +1,484 @@
+#!/usr/bin/env bash
+# dev-status - Development status tracking tool
+# Manages structured JSON state for tracking implementation progress
+# All JSON mutations use jq for safe manipulation
+
+set -euo pipefail
+
+# Get the directory where this script lives (not where it's called from)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATUS_FILE="$SCRIPT_DIR/status.json"
+
+# Valid component statuses
+VALID_STATUSES=("NOT_STARTED" "IN_PROGRESS" "COMPLETE" "BLOCKED")
+
+#######################################
+# Helper functions
+#######################################
+
+# Get ISO timestamp (portable across Linux and macOS)
+get_timestamp() {
+    date -u +"%Y-%m-%dT%H:%M:%SZ"
+}
+
+# Check if status is valid
+is_valid_status() {
+    local status="$1"
+    for valid in "${VALID_STATUSES[@]}"; do
+        if [[ "$status" == "$valid" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Atomic JSON write (write to temp, then mv)
+write_json() {
+    local json="$1"
+    local tmp_file="${STATUS_FILE}.tmp"
+    echo "$json" > "$tmp_file"
+    mv "$tmp_file" "$STATUS_FILE"
+}
+
+# Ensure status.json exists
+ensure_status_file() {
+    if [[ ! -f "$STATUS_FILE" ]]; then
+        echo "Error: status.json not found. Run 'dev-status init' first." >&2
+        exit 1
+    fi
+}
+
+#######################################
+# Commands
+#######################################
+
+# Command: init
+cmd_init() {
+    if [[ -f "$STATUS_FILE" ]]; then
+        # File exists, check if it's valid JSON
+        if jq '.' "$STATUS_FILE" >/dev/null 2>&1; then
+            echo "status.json already exists and is valid"
+            return 0
+        else
+            echo "WARNING: status.json exists but is invalid. Recreating..." >&2
+        fi
+    fi
+
+    local timestamp
+    timestamp=$(get_timestamp)
+
+    local default_json
+    default_json=$(jq -n \
+        --arg ts "$timestamp" \
+        --arg phase "Phase 1 - Foundation" \
+        --arg session "Session 1" \
+        '{
+            lastUpdated: $ts,
+            currentPhase: $phase,
+            currentSession: $session,
+            components: {},
+            decisions: [],
+            questions: [],
+            sessionHistory: [
+                {
+                    name: $session,
+                    started: $ts,
+                    summary: ""
+                }
+            ]
+        }')
+
+    write_json "$default_json"
+    echo "Initialized status.json"
+}
+
+# Command: show
+cmd_show() {
+    ensure_status_file
+
+    echo "=== Development Status ==="
+    echo ""
+
+    local phase session last_updated
+    phase=$(jq -r '.currentPhase' "$STATUS_FILE")
+    session=$(jq -r '.currentSession' "$STATUS_FILE")
+    last_updated=$(jq -r '.lastUpdated' "$STATUS_FILE")
+
+    echo "Phase: $phase"
+    echo "Session: $session"
+    echo "Last Updated: $last_updated"
+    echo ""
+
+    echo "--- Components ---"
+    local comp_count
+    comp_count=$(jq '.components | keys | length' "$STATUS_FILE")
+    if [[ "$comp_count" -eq 0 ]]; then
+        echo "  (no components tracked)"
+    else
+        jq -r '.components | to_entries[] | "  [\(.value.status)] \(.key)\(if .value.notes != "" then " - " + .value.notes else "" end)"' "$STATUS_FILE"
+    fi
+    echo ""
+
+    echo "--- Open Questions ---"
+    local question_count
+    question_count=$(jq '.questions | length' "$STATUS_FILE")
+    if [[ "$question_count" -eq 0 ]]; then
+        echo "  (no open questions)"
+    else
+        jq -r '.questions | to_entries[] | "  \(.key + 1). \(.value)"' "$STATUS_FILE"
+    fi
+    echo ""
+
+    echo "--- Recent Decisions ---"
+    local decision_count
+    decision_count=$(jq '.decisions | length' "$STATUS_FILE")
+    if [[ "$decision_count" -eq 0 ]]; then
+        echo "  (no decisions logged)"
+    else
+        jq -r '.decisions | .[-5:] | .[] | "  [\(.timestamp)] \(.text)"' "$STATUS_FILE"
+    fi
+}
+
+# Command: phase
+cmd_phase() {
+    ensure_status_file
+
+    if [[ $# -eq 0 ]]; then
+        # Get current phase
+        jq -r '.currentPhase' "$STATUS_FILE"
+    else
+        # Set new phase
+        local new_phase="$*"
+        local json
+        json=$(jq --arg phase "$new_phase" --arg ts "$(get_timestamp)" \
+            '.currentPhase = $phase | .lastUpdated = $ts' "$STATUS_FILE")
+        write_json "$json"
+        echo "Phase set to: $new_phase"
+    fi
+}
+
+# Command: component
+cmd_component() {
+    ensure_status_file
+
+    if [[ $# -lt 2 ]]; then
+        echo "Error: Usage: dev-status component <name> <status>" >&2
+        echo "Valid statuses: ${VALID_STATUSES[*]}" >&2
+        exit 1
+    fi
+
+    local name="$1"
+    local status="$2"
+
+    if ! is_valid_status "$status"; then
+        echo "Error: Invalid status '$status'" >&2
+        echo "Valid statuses: ${VALID_STATUSES[*]}" >&2
+        exit 1
+    fi
+
+    local json
+    # Check if component exists
+    local existing
+    existing=$(jq --arg name "$name" '.components[$name] // null' "$STATUS_FILE")
+
+    if [[ "$existing" == "null" ]]; then
+        # Create new component
+        json=$(jq --arg name "$name" --arg status "$status" --arg ts "$(get_timestamp)" \
+            '.components[$name] = {"status": $status, "notes": ""} | .lastUpdated = $ts' "$STATUS_FILE")
+    else
+        # Update existing component
+        json=$(jq --arg name "$name" --arg status "$status" --arg ts "$(get_timestamp)" \
+            '.components[$name].status = $status | .lastUpdated = $ts' "$STATUS_FILE")
+    fi
+
+    write_json "$json"
+    echo "Component '$name' set to: $status"
+}
+
+# Command: component-note
+cmd_component_note() {
+    ensure_status_file
+
+    if [[ $# -lt 2 ]]; then
+        echo "Error: Usage: dev-status component-note <name> <note>" >&2
+        exit 1
+    fi
+
+    local name="$1"
+    shift
+    local note="$*"
+
+    # Check if component exists
+    local existing
+    existing=$(jq --arg name "$name" '.components[$name] // null' "$STATUS_FILE")
+
+    if [[ "$existing" == "null" ]]; then
+        echo "Error: Component '$name' does not exist. Add it first with 'dev-status component'" >&2
+        exit 1
+    fi
+
+    local json
+    json=$(jq --arg name "$name" --arg note "$note" --arg ts "$(get_timestamp)" \
+        '.components[$name].notes = $note | .lastUpdated = $ts' "$STATUS_FILE")
+    write_json "$json"
+    echo "Note added to component '$name'"
+}
+
+# Command: decision
+cmd_decision() {
+    ensure_status_file
+
+    if [[ $# -eq 0 ]]; then
+        echo "Error: Usage: dev-status decision <text>" >&2
+        exit 1
+    fi
+
+    local text="$*"
+    local timestamp
+    timestamp=$(get_timestamp)
+
+    local json
+    json=$(jq --arg text "$text" --arg ts "$timestamp" \
+        '.decisions += [{"timestamp": $ts, "text": $text}] | .lastUpdated = $ts' "$STATUS_FILE")
+    write_json "$json"
+    echo "Decision logged: $text"
+}
+
+# Command: question
+cmd_question() {
+    ensure_status_file
+
+    if [[ $# -eq 0 ]]; then
+        echo "Error: Usage: dev-status question <text>" >&2
+        exit 1
+    fi
+
+    local text="$*"
+
+    local json
+    json=$(jq --arg text "$text" --arg ts "$(get_timestamp)" \
+        '.questions += [$text] | .lastUpdated = $ts' "$STATUS_FILE")
+    write_json "$json"
+    echo "Question added: $text"
+}
+
+# Command: question-resolve (1-indexed as per spec)
+cmd_question_resolve() {
+    ensure_status_file
+
+    if [[ $# -eq 0 ]]; then
+        echo "Error: Usage: dev-status question-resolve <index>" >&2
+        echo "Index is 1-based (first question is 1)" >&2
+        exit 1
+    fi
+
+    local index="$1"
+
+    # Validate index is a number
+    if ! [[ "$index" =~ ^[0-9]+$ ]]; then
+        echo "Error: Index must be a positive integer" >&2
+        exit 1
+    fi
+
+    local question_count
+    question_count=$(jq '.questions | length' "$STATUS_FILE")
+
+    # 1-indexed validation
+    if [[ "$index" -lt 1 || "$index" -gt "$question_count" ]]; then
+        echo "Error: Question index $index out of range (1-$question_count)" >&2
+        exit 1
+    fi
+
+    # Convert to 0-indexed for jq
+    local zero_index=$((index - 1))
+
+    local resolved_question
+    resolved_question=$(jq -r --argjson idx "$zero_index" '.questions[$idx]' "$STATUS_FILE")
+
+    local json
+    json=$(jq --argjson idx "$zero_index" --arg ts "$(get_timestamp)" \
+        'del(.questions[$idx]) | .lastUpdated = $ts' "$STATUS_FILE")
+    write_json "$json"
+    echo "Resolved question $index: $resolved_question"
+}
+
+# Command: session
+cmd_session() {
+    ensure_status_file
+
+    if [[ $# -eq 0 ]]; then
+        echo "Error: Usage: dev-status session <name>" >&2
+        exit 1
+    fi
+
+    local name="$*"
+    local timestamp
+    timestamp=$(get_timestamp)
+
+    local json
+    json=$(jq --arg name "$name" --arg ts "$timestamp" \
+        '.currentSession = $name |
+         .sessionHistory += [{"name": $name, "started": $ts, "summary": ""}] |
+         .lastUpdated = $ts' "$STATUS_FILE")
+    write_json "$json"
+    echo "Started new session: $name"
+}
+
+# Command: next
+cmd_next() {
+    ensure_status_file
+
+    echo "=== Suggested Next Actions ==="
+    echo ""
+
+    # Check for IN_PROGRESS components
+    local in_progress
+    in_progress=$(jq -r '.components | to_entries[] | select(.value.status == "IN_PROGRESS") | .key' "$STATUS_FILE")
+    if [[ -n "$in_progress" ]]; then
+        echo "1. Continue work on IN_PROGRESS components:"
+        echo "$in_progress" | while read -r comp; do
+            echo "   - $comp"
+        done
+        echo ""
+    fi
+
+    # Check for BLOCKED components
+    local blocked
+    blocked=$(jq -r '.components | to_entries[] | select(.value.status == "BLOCKED") | .key' "$STATUS_FILE")
+    if [[ -n "$blocked" ]]; then
+        echo "2. Resolve BLOCKED components:"
+        echo "$blocked" | while read -r comp; do
+            local note
+            note=$(jq -r --arg name "$comp" '.components[$name].notes' "$STATUS_FILE")
+            echo "   - $comp${note:+ ($note)}"
+        done
+        echo ""
+    fi
+
+    # Check for open questions
+    local question_count
+    question_count=$(jq '.questions | length' "$STATUS_FILE")
+    if [[ "$question_count" -gt 0 ]]; then
+        echo "3. Address open questions ($question_count):"
+        jq -r '.questions[:3][] | "   - " + .' "$STATUS_FILE"
+        if [[ "$question_count" -gt 3 ]]; then
+            echo "   ... and $((question_count - 3)) more"
+        fi
+        echo ""
+    fi
+
+    # Suggest starting NOT_STARTED components
+    local not_started
+    not_started=$(jq -r '.components | to_entries[] | select(.value.status == "NOT_STARTED") | .key' "$STATUS_FILE")
+    if [[ -n "$not_started" ]]; then
+        echo "4. Start work on NOT_STARTED components:"
+        echo "$not_started" | head -5 | while read -r comp; do
+            echo "   - $comp"
+        done
+        local ns_count
+        ns_count=$(echo "$not_started" | wc -l)
+        if [[ "$ns_count" -gt 5 ]]; then
+            echo "   ... and $((ns_count - 5)) more"
+        fi
+        echo ""
+    fi
+
+    # Summary stats
+    echo "--- Progress Summary ---"
+    local total complete
+    total=$(jq '.components | keys | length' "$STATUS_FILE")
+    complete=$(jq '[.components | to_entries[] | select(.value.status == "COMPLETE")] | length' "$STATUS_FILE")
+    if [[ "$total" -gt 0 ]]; then
+        local pct=$((complete * 100 / total))
+        echo "Components: $complete/$total complete ($pct%)"
+    else
+        echo "No components tracked yet"
+    fi
+}
+
+# Command: help
+cmd_help() {
+    cat <<'EOF'
+Usage: dev-status <command> [args]
+
+Development status tracking tool. Manages structured JSON state
+for tracking implementation progress.
+
+Commands:
+  init                         Initialize status.json (idempotent)
+  show                         Display current status in readable format
+  phase [name]                 Get current phase, or set to name
+  component <name> <status>    Update component status
+                               Status: NOT_STARTED, IN_PROGRESS, COMPLETE, BLOCKED
+  component-note <name> <note> Add note to a component
+  decision <text>              Log a decision with timestamp
+  question <text>              Add an open question
+  question-resolve <index>     Remove a resolved question (1-indexed)
+  next                         Show suggested next actions
+  session <name>               Mark start of new session
+  help                         Show this usage information
+
+Examples:
+  dev-status init
+  dev-status phase "Phase 2 - Implementation"
+  dev-status component scripts/setup.sh IN_PROGRESS
+  dev-status component-note scripts/setup.sh "Waiting on dependency"
+  dev-status decision "Use jq for all JSON manipulation"
+  dev-status question "How should we handle error logging?"
+  dev-status question-resolve 1
+  dev-status session "Session 3"
+  dev-status next
+EOF
+}
+
+#######################################
+# Main entry point
+#######################################
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+
+    case "$cmd" in
+        init)
+            cmd_init "$@"
+            ;;
+        show)
+            cmd_show "$@"
+            ;;
+        phase)
+            cmd_phase "$@"
+            ;;
+        component)
+            cmd_component "$@"
+            ;;
+        component-note)
+            cmd_component_note "$@"
+            ;;
+        decision)
+            cmd_decision "$@"
+            ;;
+        question)
+            cmd_question "$@"
+            ;;
+        question-resolve)
+            cmd_question_resolve "$@"
+            ;;
+        next)
+            cmd_next "$@"
+            ;;
+        session)
+            cmd_session "$@"
+            ;;
+        help|--help|-h)
+            cmd_help
+            ;;
+        *)
+            echo "Error: Unknown command '$cmd'" >&2
+            echo "Run 'dev-status help' for usage" >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

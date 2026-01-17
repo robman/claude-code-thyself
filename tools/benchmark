@@ -1,0 +1,389 @@
+#!/bin/bash
+# benchmark - Benchmark runner and result tracker for 'Claude, Code Thyself'
+#
+# Runs pytest benchmarks, records results, and provides comparison tools.
+# Writes to $CLAUDE_CODE_THYSELF_HOME/state/benchmark_history.json
+#
+# Usage: benchmark <command> [args]
+#   run [suite]        - Run benchmarks (default: all)
+#   compare            - Compare last two benchmark runs
+#   history [n]        - Show last n results (default: 10)
+#   regression-check   - Exit 1 if current results are worse than best
+#   help               - Show this help message
+
+set -euo pipefail
+
+# Source common functions
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/tool-common.sh"
+
+# Initialize configuration
+load_tool_config
+
+# Agent home directory (where benchmarks live)
+CLAUDE_CODE_THYSELF_AGENT_HOME="${CLAUDE_CODE_THYSELF_AGENT_HOME:-/home/agent}"
+
+# Benchmark directory
+BENCHMARK_DIR="${CLAUDE_CODE_THYSELF_AGENT_HOME}/dev/benchmarks"
+
+# History file location
+HISTORY_FILE="${CLAUDE_CODE_THYSELF_STATE_DIR}/benchmark_history.json"
+
+# show_help - Display usage information
+show_help() {
+    cat << 'EOF'
+benchmark - Benchmark runner and result tracker for 'Claude, Code Thyself'
+
+Usage: benchmark <command> [args]
+
+Commands:
+  run [suite]        Run benchmarks (default: all)
+                     Runs pytest on $CLAUDE_CODE_THYSELF_AGENT_HOME/dev/benchmarks/
+  compare            Compare last two benchmark runs
+  history [n]        Show last n results (default: 10)
+  regression-check   Exit 1 if current results are worse than historical best
+  help               Show this help message
+
+Environment:
+  CLAUDE_CODE_THYSELF_HOME       Base directory (default: /opt/claude-code-thyself)
+  CLAUDE_CODE_THYSELF_AGENT_HOME Agent home directory (default: /home/agent)
+  AGENT_SESSION_ID               Current session ID (default: "unknown")
+
+History file format (benchmark_history.json):
+  [
+    {
+      "suite": "all",
+      "commit": "abc1234",
+      "timestamp": "ISO-8601",
+      "passed": 10,
+      "failed": 2,
+      "total": 12,
+      "duration": 5.2
+    }
+  ]
+
+Examples:
+  benchmark run              # Run all benchmarks
+  benchmark run core         # Run core benchmark suite
+  benchmark compare          # Compare last two runs
+  benchmark history 5        # Show last 5 results
+  benchmark regression-check # Check for regressions
+EOF
+}
+
+# ensure_history - Create history file if it doesn't exist
+ensure_history() {
+    if [[ ! -f "$HISTORY_FILE" ]]; then
+        require_file "$HISTORY_FILE" '[]'
+    fi
+}
+
+# atomic_write_history - Atomically update the history file
+# Usage: atomic_write_history < json_content
+atomic_write_history() {
+    local tmp_file="${HISTORY_FILE}.tmp.$$"
+    cat > "$tmp_file"
+    mv "$tmp_file" "$HISTORY_FILE"
+}
+
+# cmd_run - Run benchmark suite
+# Usage: cmd_run [suite]
+cmd_run() {
+    local suite="${1:-all}"
+
+    # Check if benchmark directory exists
+    if [[ ! -d "$BENCHMARK_DIR" ]]; then
+        echo "WARNING: Benchmark directory not found: $BENCHMARK_DIR"
+        echo "Creating empty benchmark result."
+
+        # Record empty result to history
+        ensure_history
+        local commit="unknown"
+        if [[ -d "${CLAUDE_CODE_THYSELF_AGENT_HOME}/dev/.git" ]]; then
+            commit="$(git -C "${CLAUDE_CODE_THYSELF_AGENT_HOME}/dev" rev-parse HEAD 2>/dev/null || echo "unknown")"
+        fi
+
+        local timestamp
+        timestamp="$(date -Iseconds)"
+
+        jq --arg suite "$suite" \
+           --arg commit "$commit" \
+           --arg timestamp "$timestamp" \
+           --argjson passed 0 \
+           --argjson failed 0 \
+           --argjson total 0 \
+           --argjson duration 0 \
+           '. + [{
+               suite: $suite,
+               commit: $commit,
+               timestamp: $timestamp,
+               passed: $passed,
+               failed: $failed,
+               total: $total,
+               duration: $duration
+           }]' "$HISTORY_FILE" | atomic_write_history
+
+        audit "benchmark" "run suite=$suite status=no_benchmark_dir"
+        return 0
+    fi
+
+    # Check if pytest is available
+    if ! command -v pytest &>/dev/null && ! command -v python3 &>/dev/null; then
+        echo "WARNING: pytest not found. Cannot run benchmarks."
+        audit "benchmark" "run suite=$suite status=pytest_not_found"
+        return 0
+    fi
+
+    local results_file="/tmp/benchmark-results-$$.json"
+
+    echo "Running benchmarks..."
+    echo "Suite: $suite"
+    echo "Directory: $BENCHMARK_DIR"
+    echo ""
+
+    # Change to dev directory for pytest
+    local dev_dir="${CLAUDE_REFLEX_AGENT_HOME}/dev"
+
+    # Run pytest with JSON report
+    local pytest_exit=0
+    if [[ "$suite" == "all" ]]; then
+        # Run all benchmarks
+        (cd "$dev_dir" && python3 -m pytest benchmarks/ \
+            --json-report \
+            --json-report-file="$results_file" \
+            2>&1) || pytest_exit=$?
+    else
+        # Run specific suite
+        local suite_file="benchmarks/test_${suite}.py"
+        if [[ ! -f "${dev_dir}/${suite_file}" ]]; then
+            echo "WARNING: Suite file not found: ${suite_file}"
+            audit "benchmark" "run suite=$suite status=suite_not_found"
+            return 1
+        fi
+        (cd "$dev_dir" && python3 -m pytest "$suite_file" \
+            --json-report \
+            --json-report-file="$results_file" \
+            2>&1) || pytest_exit=$?
+    fi
+
+    # Parse results
+    if [[ -f "$results_file" ]]; then
+        local passed failed total duration
+        passed="$(jq '.summary.passed // 0' "$results_file")"
+        failed="$(jq '.summary.failed // 0' "$results_file")"
+        total="$(jq '.summary.total // 0' "$results_file")"
+        duration="$(jq '.duration // 0' "$results_file")"
+
+        echo ""
+        echo "Results:"
+        echo "  Passed:   $passed"
+        echo "  Failed:   $failed"
+        echo "  Total:    $total"
+        echo "  Duration: ${duration}s"
+
+        # Get commit hash from agent dev repo
+        local commit="unknown"
+        if [[ -d "${dev_dir}/.git" ]]; then
+            commit="$(git -C "$dev_dir" rev-parse HEAD 2>/dev/null || echo "unknown")"
+        fi
+
+        # Record to history
+        ensure_history
+        local timestamp
+        timestamp="$(date -Iseconds)"
+
+        jq --arg suite "$suite" \
+           --arg commit "$commit" \
+           --arg timestamp "$timestamp" \
+           --argjson passed "$passed" \
+           --argjson failed "$failed" \
+           --argjson total "$total" \
+           --argjson duration "$duration" \
+           '. + [{
+               suite: $suite,
+               commit: $commit,
+               timestamp: $timestamp,
+               passed: $passed,
+               failed: $failed,
+               total: $total,
+               duration: $duration
+           }]' "$HISTORY_FILE" | atomic_write_history
+
+        # Cleanup
+        rm -f "$results_file"
+
+        audit "benchmark" "run suite=$suite passed=$passed failed=$failed total=$total"
+    else
+        echo "ERROR: No results file generated"
+        audit "benchmark" "run suite=$suite status=no_results"
+        return 1
+    fi
+
+    return 0
+}
+
+# cmd_compare - Compare last two benchmark runs
+cmd_compare() {
+    ensure_history
+
+    local count
+    count="$(jq 'length' "$HISTORY_FILE")"
+
+    if (( count < 2 )); then
+        echo "Not enough history to compare (need at least 2 runs)"
+        echo "Current runs: $count"
+        return 1
+    fi
+
+    local current previous
+    current="$(jq '.[-1]' "$HISTORY_FILE")"
+    previous="$(jq '.[-2]' "$HISTORY_FILE")"
+
+    local curr_commit prev_commit
+    curr_commit="$(echo "$current" | jq -r '.commit[:7]')"
+    prev_commit="$(echo "$previous" | jq -r '.commit[:7]')"
+
+    local curr_passed curr_failed curr_total curr_duration
+    curr_passed="$(echo "$current" | jq '.passed')"
+    curr_failed="$(echo "$current" | jq '.failed')"
+    curr_total="$(echo "$current" | jq '.total')"
+    curr_duration="$(echo "$current" | jq '.duration')"
+
+    local prev_passed prev_failed prev_total prev_duration
+    prev_passed="$(echo "$previous" | jq '.passed')"
+    prev_failed="$(echo "$previous" | jq '.failed')"
+    prev_total="$(echo "$previous" | jq '.total')"
+    prev_duration="$(echo "$previous" | jq '.duration')"
+
+    echo "Comparison:"
+    echo ""
+    echo "Previous ($prev_commit):"
+    echo "  Passed: $prev_passed / $prev_total"
+    echo "  Failed: $prev_failed"
+    echo "  Duration: ${prev_duration}s"
+    echo ""
+    echo "Current ($curr_commit):"
+    echo "  Passed: $curr_passed / $curr_total"
+    echo "  Failed: $curr_failed"
+    echo "  Duration: ${curr_duration}s"
+    echo ""
+
+    # Calculate differences
+    local passed_diff=$((curr_passed - prev_passed))
+    local failed_diff=$((curr_failed - prev_failed))
+
+    if (( passed_diff > 0 )); then
+        echo "[+] Improvement: +${passed_diff} tests passing"
+    elif (( passed_diff < 0 )); then
+        echo "[-] Regression: ${passed_diff} tests now failing"
+    else
+        echo "[=] No change in passed tests"
+    fi
+
+    if (( failed_diff > 0 )); then
+        echo "[-] +${failed_diff} new failures"
+    elif (( failed_diff < 0 )); then
+        echo "[+] ${failed_diff#-} fewer failures"
+    fi
+
+    audit "benchmark" "compare prev=$prev_commit curr=$curr_commit"
+    return 0
+}
+
+# cmd_history - Show last n results
+# Usage: cmd_history [n]
+cmd_history() {
+    local limit="${1:-10}"
+
+    ensure_history
+
+    local count
+    count="$(jq 'length' "$HISTORY_FILE")"
+
+    if (( count == 0 )); then
+        echo "No benchmark history available."
+        return 0
+    fi
+
+    echo "Benchmark History (last $limit of $count runs):"
+    echo ""
+
+    # Display as formatted table
+    jq -r ".[-${limit}:] | reverse | .[] |
+        \"[\(.timestamp)] \(.suite) @ \(.commit[:7]) - Passed: \(.passed)/\(.total), Failed: \(.failed), Duration: \(.duration)s\"" \
+        "$HISTORY_FILE"
+
+    audit "benchmark" "history limit=$limit"
+    return 0
+}
+
+# cmd_regression_check - Check if current results are worse than best
+cmd_regression_check() {
+    ensure_history
+
+    local count
+    count="$(jq 'length' "$HISTORY_FILE")"
+
+    if (( count == 0 )); then
+        echo "No benchmark history available."
+        echo "Cannot perform regression check without history."
+        return 0
+    fi
+
+    local best_passed current_passed
+    best_passed="$(jq '[.[].passed] | max // 0' "$HISTORY_FILE")"
+    current_passed="$(jq '.[-1].passed // 0' "$HISTORY_FILE")"
+
+    if (( current_passed < best_passed )); then
+        echo "REGRESSION DETECTED"
+        echo "Current: $current_passed passed"
+        echo "Best:    $best_passed passed"
+        echo "Delta:   -$((best_passed - current_passed))"
+        audit "benchmark" "regression-check status=regression current=$current_passed best=$best_passed"
+        return 1
+    else
+        echo "OK: No regression detected"
+        echo "Current: $current_passed passed"
+        echo "Best:    $best_passed passed"
+        audit "benchmark" "regression-check status=ok current=$current_passed best=$best_passed"
+        return 0
+    fi
+}
+
+# Main command dispatcher
+main() {
+    # Require jq for JSON operations
+    if ! command -v jq &>/dev/null; then
+        echo "ERROR: jq is required but not found. Please install jq." >&2
+        exit 1
+    fi
+
+    local command="${1:-help}"
+
+    case "$command" in
+        run)
+            shift || true
+            cmd_run "$@"
+            ;;
+        compare)
+            cmd_compare
+            ;;
+        history)
+            shift || true
+            cmd_history "$@"
+            ;;
+        regression-check)
+            cmd_regression_check
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            echo "Unknown command: $command" >&2
+            echo "Use 'benchmark help' for usage information." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

@@ -1,0 +1,144 @@
+#!/bin/bash
+# request-restart - Request a session restart for 'Claude, Code Thyself'
+#
+# Allows the agent to request a restart after committing code changes.
+# The cct's auto-respawn will handle restarting the session.
+#
+# Usage: request-restart [reason]
+#   reason    - Optional reason for restart (default: "Code update")
+#
+# This tool:
+#   1. Writes a restart-requested state file with timestamp and reason
+#   2. Logs the request to the progress tool
+#   3. Outputs confirmation message
+#
+# The agent-runner.ts checks for this file between turns and exits
+# cleanly when found. The watchdog then auto-respawns a new session.
+
+set -euo pipefail
+
+# Source common functions
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/tool-common.sh"
+
+# Initialize configuration
+load_tool_config
+
+# Restart request file location
+RESTART_FILE="${CLAUDE_CODE_THYSELF_STATE_DIR}/restart-requested"
+
+# show_help - Display usage information
+show_help() {
+    cat << 'EOF'
+request-restart - Request a session restart for 'Claude, Code Thyself'
+
+Usage: request-restart [reason]
+
+Arguments:
+  reason    Optional reason for restart (default: "Code update")
+
+Description:
+  This tool allows the agent to request a graceful session restart,
+  typically after committing code changes that need to be tested.
+
+  When called, it:
+  1. Creates /opt/claude-code-thyself/state/restart-requested with metadata
+  2. Logs "Requesting restart: <reason>" to the progress tool
+  3. Outputs confirmation message
+  4. Exits with code 0
+
+  The agent-runner checks for this file between conversation turns.
+  When found, it exits cleanly and the cct auto-respawns a new
+  session running on the updated code.
+
+Environment:
+  CLAUDE_CODE_THYSELF_HOME   Base directory (default: /opt/claude-code-thyself)
+  AGENT_SESSION_ID           Current session ID (default: "unknown")
+
+Examples:
+  # Default reason
+  request-restart
+
+  # Custom reason
+  request-restart "Testing SDK tool dispatch optimization"
+
+  # After committing changes
+  git-safe commit "Improved tool error handling"
+  request-restart "Testing improved tool error handling"
+
+Workflow:
+  1. Make code changes
+  2. Run tests: npm test
+  3. Commit: git-safe commit "description"
+  4. Request restart: request-restart "Testing my changes"
+  5. Agent exits cleanly, watchdog respawns new session
+  6. New session runs on updated code
+EOF
+}
+
+# cmd_request - Request a restart
+# Usage: cmd_request [reason]
+cmd_request() {
+    local reason="${*:-Code update}"
+    local session_id="${AGENT_SESSION_ID:-unknown}"
+    local timestamp
+    local datetime
+
+    timestamp="$(date +%s)"
+    datetime="$(date -Iseconds)"
+
+    # Ensure state directory exists
+    require_file "$RESTART_FILE"
+
+    # Write restart request file with metadata
+    if command -v jq &>/dev/null; then
+        jq -n \
+            --argjson timestamp "$timestamp" \
+            --arg datetime "$datetime" \
+            --arg reason "$reason" \
+            --arg session "$session_id" \
+            '{
+                timestamp: $timestamp,
+                datetime: $datetime,
+                reason: $reason,
+                session: $session
+            }' > "$RESTART_FILE"
+    else
+        # Fallback without jq (basic escaping)
+        cat > "$RESTART_FILE" << EOF
+{
+    "timestamp": ${timestamp},
+    "datetime": "${datetime}",
+    "reason": "${reason//\"/\\\"}",
+    "session": "${session_id//\"/\\\"}"
+}
+EOF
+    fi
+
+    # Log to progress tool
+    local progress_tool="${SCRIPT_DIR}/progress"
+    if [[ -x "$progress_tool" ]]; then
+        "$progress_tool" append "Requesting restart: $reason" 2>/dev/null || true
+    fi
+
+    audit "request-restart" "reason='$reason'"
+    echo "Restart requested: $reason"
+    echo "Session will exit cleanly at the next turn."
+}
+
+# Main command dispatcher
+main() {
+    local command="${1:-}"
+
+    case "$command" in
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            # Any argument (or none) is treated as the reason
+            cmd_request "$@"
+            ;;
+    esac
+}
+
+main "$@"

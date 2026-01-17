@@ -1,0 +1,24 @@
+# Claude, Code Thyself Configuration
+# Copy this file to claude-code-thyself.conf and customize
+
+# Admin user (must have sudo privileges, runs setup scripts)
+CLAUDE_CODE_THYSELF_ADMIN_USER="ubuntu"
+
+# Installation directory (platform code, tools, cct daemon)
+CLAUDE_CODE_THYSELF_HOME="/opt/claude-code-thyself"
+
+# Log directory
+CLAUDE_CODE_THYSELF_LOG_DIR="/var/log/claude-code-thyself"
+
+# Source repository to clone for the agent's working code
+# This gets cloned as a bare repo to $CLAUDE_CODE_THYSELF_HOME/repos/origin.git
+CLAUDE_CODE_THYSELF_REPO_SOURCE=""  # REQUIRED: e.g., "https://github.com/user/my-agent-code.git"
+
+# Agent home directory
+CLAUDE_CODE_THYSELF_AGENT_HOME="/home/agent"
+
+# claude-mem port
+CLAUDE_MEM_PORT="37777"
+
+# Anthropic API Key (can also be set as environment variable)
+ANTHROPIC_API_KEY=""  # REQUIRED

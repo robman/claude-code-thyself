@@ -1,0 +1,203 @@
+#!/bin/bash
+# progress - Progress log management tool for 'Claude, Code Thyself'
+#
+# Manages a timestamped progress log for tracking agent activity.
+# Used for debugging, monitoring, and session review.
+#
+# Usage: progress <command> [args]
+#   read [n]           - Show last n entries (default: 20)
+#   append <message>   - Add timestamped progress entry
+#   search <pattern>   - Search progress history (case-insensitive)
+#   clear              - Clear progress log (cct only)
+#   help               - Show this help message
+
+set -euo pipefail
+
+# Source common functions
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/tool-common.sh"
+
+# Initialize configuration
+load_tool_config
+
+# Progress file location
+PROGRESS_FILE="${CLAUDE_CODE_THYSELF_STATE_DIR}/progress.txt"
+
+# Maximum entries to keep
+MAX_ENTRIES=100
+
+# Archive directory for cleared logs
+ARCHIVE_DIR="${CLAUDE_CODE_THYSELF_STATE_DIR}/archives"
+
+# Initial file content
+PROGRESS_HEADER="# Progress Log
+# Format: [timestamp] [session_id] message
+"
+
+# show_help - Display usage information
+show_help() {
+    cat << 'EOF'
+progress - Progress log management tool for 'Claude, Code Thyself'
+
+Usage: progress <command> [args]
+
+Commands:
+  read [n]           Show last n entries (default: 20)
+  append <message>   Add timestamped progress entry with session ID
+  search <pattern>   Search progress history (case-insensitive)
+  clear              Clear progress log (cct user only)
+  help               Show this help message
+
+Environment:
+  CLAUDE_CODE_THYSELF_HOME   Base directory (default: /opt/claude-code-thyself)
+  AGENT_SESSION_ID           Current session ID (default: "unknown")
+
+Log Format:
+  [ISO-8601-timestamp] [session-id] message
+
+Examples:
+  progress append "Started working on feature X"
+  progress read 10
+  progress search "error"
+EOF
+}
+
+# ensure_file - Ensure progress file exists with header
+ensure_file() {
+    require_file "$PROGRESS_FILE" "$PROGRESS_HEADER"
+}
+
+# cmd_read - Show last n entries
+# Usage: cmd_read [n]
+cmd_read() {
+    local lines="${1:-20}"
+
+    # Validate input is a number
+    if ! [[ "$lines" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: Invalid number of lines: $lines" >&2
+        exit 1
+    fi
+
+    ensure_file
+
+    tail -n "$lines" "$PROGRESS_FILE"
+    audit "progress" "read lines=$lines"
+}
+
+# cmd_append - Add timestamped progress entry
+# Usage: cmd_append <message>
+cmd_append() {
+    local message="$*"
+    local session_id="${AGENT_SESSION_ID:-unknown}"
+    local timestamp
+
+    if [[ -z "$message" ]]; then
+        echo "ERROR: Message is required" >&2
+        echo "Usage: progress append <message>" >&2
+        exit 1
+    fi
+
+    ensure_file
+
+    timestamp="$(date -Iseconds)"
+    echo "[$timestamp] [$session_id] $message" >> "$PROGRESS_FILE"
+
+    # Trim if too long (keep header + MAX_ENTRIES)
+    local total_lines
+    total_lines="$(wc -l < "$PROGRESS_FILE")"
+
+    # Trim when we exceed MAX_ENTRIES + buffer (to avoid trimming on every append)
+    if (( total_lines > MAX_ENTRIES + 10 )); then
+        # Keep header lines and last MAX_ENTRIES data lines
+        {
+            head -n 3 "$PROGRESS_FILE"
+            tail -n "$MAX_ENTRIES" "$PROGRESS_FILE" | tail -n +1
+        } > "${PROGRESS_FILE}.tmp"
+        mv "${PROGRESS_FILE}.tmp" "$PROGRESS_FILE"
+    fi
+
+    echo "Progress logged"
+    audit "progress" "append"
+}
+
+# cmd_search - Search progress history
+# Usage: cmd_search <pattern>
+cmd_search() {
+    local pattern="${1:-}"
+
+    if [[ -z "$pattern" ]]; then
+        echo "ERROR: Search pattern is required" >&2
+        echo "Usage: progress search <pattern>" >&2
+        exit 1
+    fi
+
+    ensure_file
+
+    # Case-insensitive grep, show results or "no matches" message
+    if ! grep -i "$pattern" "$PROGRESS_FILE" 2>/dev/null; then
+        echo "No matches found"
+    fi
+
+    audit "progress" "search pattern='$pattern'"
+}
+
+# cmd_clear - Clear progress log (cct only)
+cmd_clear() {
+    local current_user
+    current_user="$(whoami)"
+
+    # Only cct user can clear
+    if [[ "$current_user" != "cct" ]]; then
+        echo "ERROR: Only cct can clear progress log" >&2
+        exit 1
+    fi
+
+    ensure_file
+
+    # Archive first
+    mkdir -p "$ARCHIVE_DIR"
+    cp "$PROGRESS_FILE" "${ARCHIVE_DIR}/progress-$(date +%Y%m%d-%H%M%S).txt"
+
+    # Reset with cleared notice
+    cat > "$PROGRESS_FILE" << EOF
+# Progress Log (cleared $(date -Iseconds))
+# Format: [timestamp] [session_id] message
+
+EOF
+
+    echo "Progress log archived and cleared"
+    audit "progress" "clear"
+}
+
+# Main command dispatcher
+main() {
+    local command="${1:-help}"
+
+    case "$command" in
+        read)
+            shift || true
+            cmd_read "$@"
+            ;;
+        append)
+            shift || true
+            cmd_append "$@"
+            ;;
+        search)
+            shift || true
+            cmd_search "$@"
+            ;;
+        clear)
+            cmd_clear
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            echo "Unknown command: $command" >&2
+            echo "Use 'progress help' for usage information." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

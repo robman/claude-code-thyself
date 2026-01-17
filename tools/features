@@ -1,0 +1,317 @@
+#!/bin/bash
+# features - Feature list CRUD tool for 'Claude, Code Thyself'
+#
+# Manages feature tracking with evidence-based verification.
+# Features must have evidence files to be marked as passing.
+#
+# Usage: features <command> [args]
+#   list [filter]              - List features (all, pending, passing, or category)
+#   get <id>                   - Get single feature by ID
+#   add <id> <category> <desc> - Add new feature
+#   mark-pass <id> <evidence>  - Mark feature passing (requires evidence file)
+#   mark-fail <id> [reason]    - Mark feature failing
+#   stats                      - Show summary statistics
+#   help                       - Show this help message
+
+set -euo pipefail
+
+# Source common functions
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/tool-common.sh"
+
+# Initialize configuration
+load_tool_config
+
+# Require jq for JSON operations
+require_command jq
+
+# Features file location
+FEATURES_FILE="${CLAUDE_CODE_THYSELF_STATE_DIR}/feature_list.json"
+EVIDENCE_DIR="${CLAUDE_CODE_THYSELF_STATE_DIR}/evidence"
+
+# show_help - Display usage information
+show_help() {
+    cat << 'EOF'
+features - Feature list CRUD tool for 'Claude, Code Thyself'
+
+Usage: features <command> [args]
+
+Commands:
+  list [filter]              List features
+                             Filters: all (default), pending, passing, or <category>
+  get <id>                   Get single feature by ID
+  add <id> <cat> <desc>      Add new feature (fails if ID exists)
+  mark-pass <id> <evidence>  Mark feature as passing (requires evidence file with 3+ lines)
+  mark-fail <id> [reason]    Mark feature as failing with optional reason
+  stats                      Show summary statistics (total, passing, failing, percentage)
+  help                       Show this help message
+
+Environment:
+  CLAUDE_CODE_THYSELF_HOME   Base directory (default: /opt/claude-code-thyself)
+
+Examples:
+  features add auth-login core "User can log in with valid credentials"
+  features mark-pass auth-login ./test-output.txt
+  features list pending
+  features stats
+EOF
+}
+
+# ensure_features_file - Create features file if it doesn't exist
+ensure_features_file() {
+    require_file "$FEATURES_FILE" '[]'
+}
+
+# cmd_list - List features with optional filter
+# Usage: cmd_list [filter]
+cmd_list() {
+    local filter="${1:-all}"
+
+    ensure_features_file
+
+    case "$filter" in
+        all)
+            jq '.' "$FEATURES_FILE"
+            ;;
+        pending)
+            jq '[.[] | select(.passes == false)]' "$FEATURES_FILE"
+            ;;
+        passing)
+            jq '[.[] | select(.passes == true)]' "$FEATURES_FILE"
+            ;;
+        *)
+            # Treat as category name
+            jq --arg cat "$filter" '[.[] | select(.category == $cat)]' "$FEATURES_FILE"
+            ;;
+    esac
+
+    audit "features" "list filter=$filter"
+}
+
+# cmd_get - Get single feature by ID
+# Usage: cmd_get <id>
+cmd_get() {
+    local id="${1:-}"
+
+    if [[ -z "$id" ]]; then
+        die "Feature ID required. Usage: features get <id>"
+    fi
+
+    ensure_features_file
+
+    local result
+    result="$(jq --arg id "$id" '.[] | select(.id == $id)' "$FEATURES_FILE")"
+
+    if [[ -z "$result" ]]; then
+        echo "Feature not found: $id"
+        return 1
+    fi
+
+    echo "$result"
+    audit "features" "get id=$id"
+}
+
+# cmd_add - Add new feature
+# Usage: cmd_add <id> <category> <description>
+cmd_add() {
+    local id="${1:-}"
+    local category="${2:-}"
+    local description="${3:-}"
+
+    if [[ -z "$id" ]]; then
+        die "Feature ID required. Usage: features add <id> <category> <description>"
+    fi
+
+    if [[ -z "$category" ]]; then
+        die "Category required. Usage: features add <id> <category> <description>"
+    fi
+
+    if [[ -z "$description" ]]; then
+        die "Description required. Usage: features add <id> <category> <description>"
+    fi
+
+    ensure_features_file
+
+    # Check if ID already exists
+    local existing
+    existing="$(jq --arg id "$id" '.[] | select(.id == $id)' "$FEATURES_FILE")"
+    if [[ -n "$existing" ]]; then
+        die "Feature with id '$id' already exists"
+    fi
+
+    # Add new feature with atomic write
+    local timestamp
+    timestamp="$(date -Iseconds)"
+
+    jq --arg id "$id" \
+       --arg cat "$category" \
+       --arg desc "$description" \
+       --arg created "$timestamp" \
+       '. + [{
+           id: $id,
+           category: $cat,
+           description: $desc,
+           passes: false,
+           created: $created,
+           passed_at: null,
+           last_failure: null,
+           failure_reason: null
+       }]' "$FEATURES_FILE" > "${FEATURES_FILE}.tmp" \
+    && mv "${FEATURES_FILE}.tmp" "$FEATURES_FILE"
+
+    echo "Added feature: $id"
+    audit "features" "add id=$id category=$category"
+}
+
+# cmd_mark_pass - Mark feature as passing with evidence
+# Usage: cmd_mark_pass <id> <evidence_file>
+cmd_mark_pass() {
+    local id="${1:-}"
+    local evidence_file="${2:-}"
+
+    if [[ -z "$id" ]]; then
+        die "Feature ID required. Usage: features mark-pass <id> <evidence_file>"
+    fi
+
+    if [[ -z "$evidence_file" ]]; then
+        die "Evidence file required. Usage: features mark-pass <id> <evidence_file>"
+    fi
+
+    if [[ ! -f "$evidence_file" ]]; then
+        die "Evidence file not found: $evidence_file"
+    fi
+
+    # Validate evidence isn't trivial (require at least 3 lines)
+    local evidence_lines
+    evidence_lines="$(wc -l < "$evidence_file")"
+    if (( evidence_lines < 3 )); then
+        die "Evidence file too short ($evidence_lines lines). Provide meaningful test output (minimum 3 lines)."
+    fi
+
+    ensure_features_file
+
+    # Check if feature exists
+    local existing
+    existing="$(jq --arg id "$id" '.[] | select(.id == $id)' "$FEATURES_FILE")"
+    if [[ -z "$existing" ]]; then
+        die "Feature not found: $id"
+    fi
+
+    # Update status with atomic write
+    local timestamp
+    timestamp="$(date -Iseconds)"
+
+    jq --arg id "$id" \
+       --arg passed_at "$timestamp" \
+       'map(if .id == $id then . + {passes: true, passed_at: $passed_at} else . end)' \
+       "$FEATURES_FILE" > "${FEATURES_FILE}.tmp" \
+    && mv "${FEATURES_FILE}.tmp" "$FEATURES_FILE"
+
+    # Archive evidence
+    mkdir -p "$EVIDENCE_DIR"
+    local evidence_name
+    evidence_name="${id}-$(date +%Y%m%d-%H%M%S).txt"
+    cp "$evidence_file" "${EVIDENCE_DIR}/${evidence_name}"
+
+    echo "Marked feature '$id' as passing"
+    echo "Evidence archived: ${evidence_name}"
+    audit "features" "mark-pass id=$id evidence_lines=$evidence_lines"
+}
+
+# cmd_mark_fail - Mark feature as failing
+# Usage: cmd_mark_fail <id> [reason]
+cmd_mark_fail() {
+    local id="${1:-}"
+    local reason="${2:-}"
+
+    if [[ -z "$id" ]]; then
+        die "Feature ID required. Usage: features mark-fail <id> [reason]"
+    fi
+
+    ensure_features_file
+
+    # Check if feature exists
+    local existing
+    existing="$(jq --arg id "$id" '.[] | select(.id == $id)' "$FEATURES_FILE")"
+    if [[ -z "$existing" ]]; then
+        die "Feature not found: $id"
+    fi
+
+    # Update status with atomic write
+    local timestamp
+    timestamp="$(date -Iseconds)"
+
+    jq --arg id "$id" \
+       --arg last_failure "$timestamp" \
+       --arg reason "$reason" \
+       'map(if .id == $id then . + {passes: false, last_failure: $last_failure, failure_reason: (if $reason == "" then null else $reason end)} else . end)' \
+       "$FEATURES_FILE" > "${FEATURES_FILE}.tmp" \
+    && mv "${FEATURES_FILE}.tmp" "$FEATURES_FILE"
+
+    echo "Marked feature '$id' as failing"
+    audit "features" "mark-fail id=$id reason='$reason'"
+}
+
+# cmd_stats - Show summary statistics
+cmd_stats() {
+    ensure_features_file
+
+    local total passing failing
+
+    total="$(jq 'length' "$FEATURES_FILE")"
+    passing="$(jq '[.[] | select(.passes == true)] | length' "$FEATURES_FILE")"
+    failing="$(jq '[.[] | select(.passes == false)] | length' "$FEATURES_FILE")"
+
+    echo "Total:   $total"
+    echo "Passing: $passing"
+    echo "Failing: $failing"
+
+    if (( total > 0 )); then
+        local pct
+        pct=$((passing * 100 / total))
+        echo "Progress: ${pct}%"
+    fi
+
+    audit "features" "stats total=$total passing=$passing failing=$failing"
+}
+
+# Main command dispatcher
+main() {
+    local command="${1:-help}"
+
+    case "$command" in
+        list)
+            shift || true
+            cmd_list "$@"
+            ;;
+        get)
+            shift || true
+            cmd_get "$@"
+            ;;
+        add)
+            shift || true
+            cmd_add "$@"
+            ;;
+        mark-pass)
+            shift || true
+            cmd_mark_pass "$@"
+            ;;
+        mark-fail)
+            shift || true
+            cmd_mark_fail "$@"
+            ;;
+        stats)
+            cmd_stats
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        *)
+            echo "Unknown command: $command" >&2
+            echo "Use 'features help' for usage information." >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# dev-log - Progress logging tool
+# Manages plain text log file for tracking development progress
+
+set -euo pipefail
+
+# Get the directory where this script lives (not where it's called from)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_FILE="$SCRIPT_DIR/progress.log"
+
+# Default number of entries to show
+DEFAULT_READ_COUNT=20
+
+#######################################
+# Helper functions
+#######################################
+
+# Get ISO timestamp (portable across Linux and macOS)
+get_timestamp() {
+    date -u +"%Y-%m-%dT%H:%M:%SZ"
+}
+
+# Ensure log file exists
+ensure_log_exists() {
+    if [[ ! -f "$LOG_FILE" ]]; then
+        touch "$LOG_FILE"
+    fi
+}
+
+#######################################
+# Commands
+#######################################
+
+# Command: append
+cmd_append() {
+    if [[ $# -eq 0 ]]; then
+        echo "Error: Usage: dev-log append <message>" >&2
+        exit 1
+    fi
+
+    local message="$*"
+    local timestamp
+    timestamp=$(get_timestamp)
+
+    ensure_log_exists
+
+    echo "$timestamp $message" >> "$LOG_FILE"
+    echo "Logged: $message"
+}
+
+# Command: read
+cmd_read() {
+    local count="${1:-$DEFAULT_READ_COUNT}"
+
+    # Validate count is a number
+    if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+        echo "Error: Count must be a positive integer" >&2
+        exit 1
+    fi
+
+    ensure_log_exists
+
+    if [[ ! -s "$LOG_FILE" ]]; then
+        echo "(log is empty)"
+        return 0
+    fi
+
+    tail -n "$count" "$LOG_FILE"
+}
+
+# Command: search
+cmd_search() {
+    if [[ $# -eq 0 ]]; then
+        echo "Error: Usage: dev-log search <pattern>" >&2
+        exit 1
+    fi
+
+    local pattern="$*"
+
+    ensure_log_exists
+
+    if [[ ! -s "$LOG_FILE" ]]; then
+        echo "No matches found (log is empty)"
+        return 0
+    fi
+
+    local matches
+    matches=$(grep -i "$pattern" "$LOG_FILE" 2>/dev/null || true)
+
+    if [[ -z "$matches" ]]; then
+        echo "No matches found for: $pattern"
+    else
+        echo "$matches"
+    fi
+}
+
+# Command: help
+cmd_help() {
+    cat <<EOF
+Usage: dev-log <command> [args]
+
+Progress logging tool. Manages plain text log file for tracking
+development progress with timestamped entries.
+
+Commands:
+  append <message>    Add timestamped progress entry
+  read [n]            Show last n entries (default: $DEFAULT_READ_COUNT)
+  search <pattern>    Search log entries (case-insensitive)
+  help                Show this usage information
+
+Examples:
+  dev-log append "Started implementing feature X"
+  dev-log append "Fixed bug in authentication module"
+  dev-log read
+  dev-log read 50
+  dev-log search "feature"
+  dev-log search "bug fix"
+
+File location: $LOG_FILE
+EOF
+}
+
+#######################################
+# Main entry point
+#######################################
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+
+    case "$cmd" in
+        append)
+            cmd_append "$@"
+            ;;
+        read)
+            cmd_read "$@"
+            ;;
+        search)
+            cmd_search "$@"
+            ;;
+        help|--help|-h)
+            cmd_help
+            ;;
+        *)
+            echo "Error: Unknown command '$cmd'" >&2
+            echo "Run 'dev-log help' for usage" >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
