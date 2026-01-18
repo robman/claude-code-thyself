@@ -4,6 +4,8 @@ A sandboxed, self-improving AI agent platform.
 
 'Claude, Code Thyself' (CCT) provides a secure environment where an AI agent can safely modify and improve its own codebase - including its runtime code and the Anthropic SDK itself - while operating within strict security boundaries enforced by Unix permissions, network restrictions, and an external CCT process.
 
+Checkout the [launch post on substack](https://latentgeometrylab.robman.fyi/p/claude-code-thyself)
+
 ## Background: What is Claude Code?
 
 Claude Code is Anthropic's official CLI tool that allows developers to interact with Claude for software engineering tasks. When you run Claude Code, you're interacting with an AI agent that can read files, write code, execute commands, search codebases, and spawn sub-agents to handle complex tasks. The agent runs in a loop: it receives your prompt, thinks about what to do, uses tools to accomplish tasks, and responds.
