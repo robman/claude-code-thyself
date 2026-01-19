@@ -6,6 +6,14 @@ A sandboxed, self-improving AI agent platform.
 
 Checkout the [launch post on substack](https://latentgeometrylab.robman.fyi/p/claude-code-thyself)
 
+> 
+> **WARNING:**
+> 
+> This project involves running a very autonomous agent. If you’re not comfortable with managing such a tool then you should think carefully before you experiment with this. These agents can run independently for extended periods and use a significant number of tokens - and therefore API costs.
+> 
+> This risk is your responsibility.
+> 
+
 ## Background: What is Claude Code?
 
 Claude Code is Anthropic's official CLI tool that allows developers to interact with Claude for software engineering tasks. When you run Claude Code, you're interacting with an AI agent that can read files, write code, execute commands, search codebases, and spawn sub-agents to handle complex tasks. The agent runs in a loop: it receives your prompt, thinks about what to do, uses tools to accomplish tasks, and responds.
@@ -951,13 +959,6 @@ claude-code-thyself/
   - Coordinated snapshots (workspace + SDK)
   - snapshot.sh admin tool (create/restore/list/reset)
   - SDK local origin with upstream remote
-
-### Coming Soon
-
-- **Phase 8: End-to-End Testing & Polish**
-  - Full integration testing on target VM
-  - Systemd service installation
-  - First agent run and iteration
 
 ---
 
